@@ -1,0 +1,95 @@
+name: Compilar para Android
+
+# O botão manual para tu disparares a compilação
+on: 
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: 'Nome personalizado da Release (deixa vazio para usar o título do commit)'
+        required: false
+        default: ''
+
+# --- ALTERAÇÃO 1: DAR PERMISSÃO AO ROBÔ ---
+# O GitHub precisa que autorizes explicitamente o robô a escrever no repositório para poder criar a Release.
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clonar o código
+        uses: actions/checkout@v4
+
+      # A versão/tag da release tem de corresponder EXATAMENTE à versão
+      # declarada em pubspec.yaml (versionName/versionCode lidos pela app via
+      # PackageInfo). Faz bump manual de `version: X.Y.Z+B` antes de publicar,
+      # caso contrário as apps instaladas entram em loop a reportar atualização.
+      - name: Ler versão do pubspec.yaml
+        id: versao
+        run: |
+          VERSAO=$(grep -E '^version:' pubspec.yaml | head -n 1 | sed -E 's/^version:[[:space:]]*//' | tr -d '\r' | tr -d '[:space:]')
+          if [ -z "$VERSAO" ]; then
+            echo "::error::Não foi possível ler a versão de pubspec.yaml"
+            exit 1
+          fi
+          echo "versao=$VERSAO" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSAO" >> "$GITHUB_OUTPUT"
+          echo "Versão/tag da release: v$VERSAO"
+
+      - name: Instalar Java (Necessário para Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Instalar o Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Instalar Dependências (pub get)
+        run: flutter pub get
+
+      - name: Restaurar keystore de assinatura
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/app/release-key.jks
+          cat > android/key.properties <<EOF
+          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          storeFile=release-key.jks
+          EOF
+
+      - name: Compilar Android (APK)
+        run: flutter build apk --release
+
+      - name: Guardar o Ficheiro APK (Artefacto)
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Obter mensagem do último commit
+        id: commit
+        run: |
+          echo "mensagem<<EOF" >> $GITHUB_OUTPUT
+          git log -1 --pretty=%B >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "assunto<<EOF" >> $GITHUB_OUTPUT
+          git log -1 --pretty=%s >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      # --- ALTERAÇÃO 2: CRIAR A RELEASE AUTOMATICAMENTE ---
+      - name: Publicar Release Oficial
+        uses: softprops/action-gh-release@v2
+        with:
+          # Tag derivada da versão do pubspec.yaml (ex.: `version: 1.0.5+7`
+          # → tag `v1.0.5+7`), igual ao que a app instalada reporta.
+          tag_name: v${{ steps.versao.outputs.versao }}
+          name: ${{ github.event.inputs.release_name != '' && github.event.inputs.release_name || format('O Meu Saldo v{0} - {1}', steps.versao.outputs.versao, steps.commit.outputs.assunto) }}
+          body: |
+            **Alterações:**
+            ${{ steps.commit.outputs.mensagem }}
+          files: build/app/outputs/flutter-apk/app-release.apk

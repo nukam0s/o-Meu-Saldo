@@ -1,0 +1,44 @@
+name: Compilar para iOS
+
+# Isto diz ao GitHub que o robô só corre quando tu carregares num botão manualmente
+on: 
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    # O GitHub vai alugar um Mac na nuvem por uns minutos para ti
+    runs-on: macos-latest
+
+    steps:
+      # 1. Copia o teu código para dentro do Mac do GitHub
+      - name: Clonar o código
+        uses: actions/checkout@v3
+
+      # 2. Instala o Flutter no Mac do GitHub
+      - name: Instalar o Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      # 3. Descarrega os pacotes da tua app
+      - name: Instalar Dependências (pub get)
+        run: flutter pub get
+
+      # 4. Compila a aplicação para iOS (SEM exigir certificado pago da Apple)
+      - name: Compilar iOS (No Codesign)
+        run: flutter build ios --release --no-codesign
+
+      # 5. Cria uma pasta Payload e enfia lá a app (o formato que o iOS precisa)
+      - name: Preparar ficheiro IPA
+        run: |
+          mkdir -p build/ios/iphoneos/Payload
+          mv build/ios/iphoneos/Runner.app build/ios/iphoneos/Payload/
+          cd build/ios/iphoneos
+          zip -qq -r O_Meu_Saldo_iOS.ipa Payload
+
+      # 6. Guarda o ficheiro final no GitHub para tu o poderes descarregar!
+      - name: Guardar o Ficheiro IPA
+        uses: actions/upload-artifact@v3
+        with:
+          name: App-iOS-Sem-Assinatura
+          path: build/ios/iphoneos/O_Meu_Saldo_iOS.ipa

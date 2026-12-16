@@ -1,0 +1,36 @@
+name: Compilar para iOS
+
+on: 
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Clonar o código
+        uses: actions/checkout@v4
+
+      - name: Instalar o Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Instalar Dependências (pub get)
+        run: flutter pub get
+
+      - name: Compilar iOS (No Codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Preparar ficheiro IPA
+        run: |
+          mkdir -p build/ios/iphoneos/Payload
+          mv build/ios/iphoneos/Runner.app build/ios/iphoneos/Payload/
+          cd build/ios/iphoneos
+          zip -qq -r O_Meu_Saldo_iOS.ipa Payload
+
+      - name: Guardar o Ficheiro IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-iOS-Sem-Assinatura
+          path: build/ios/iphoneos/O_Meu_Saldo_iOS.ipa
