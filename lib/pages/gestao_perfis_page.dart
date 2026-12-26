@@ -18,6 +18,7 @@ class GestaoPerfisPage extends StatefulWidget {
 class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
   List<Perfil> _perfis = [];
   bool _aCarregar = true;
+  bool _aEliminar = false;
 
   static const List<String> _emojis = ['👤', '👩', '👨', '👧', '👦', '🧑', '👴', '👵', '🐱', '🐶', '🌟', '💼', '🏠', '🎮', '📚', '🎯'];
   static const List<Color> _cores = [
@@ -151,6 +152,7 @@ class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
     final nomeController = TextEditingController(text: perfil?.nome ?? '');
     String emojiSel = perfil?.emoji ?? _emojis.first;
     Color corSel = Color(perfil?.cor ?? _cores.first.toARGB32());
+    bool aGuardar = false;
 
     showDialog(
       context: context,
@@ -208,25 +210,40 @@ class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
               actions: [
                 TextButton(onPressed: () => Navigator.pop(dialogCtx), child: Text(l10n.cancelar)),
                 ElevatedButton(
-                  onPressed: () async {
-                    final nome = nomeController.text.trim();
-                    if (nome.isEmpty) return;
-                    try {
-                      if (perfil == null) {
-                        await ProfileService.instance.criarPerfil(nome: nome, emoji: emojiSel, cor: corSel.toARGB32());
-                        if (!dialogCtx.mounted) return;
-                        ScaffoldMessenger.of(dialogCtx).showSnackBar(SnackBar(content: Text(l10n.perfilCriado)));
-                      } else {
-                        await ProfileService.instance.atualizarPerfil(perfil.copyWith(nome: nome, emoji: emojiSel, cor: corSel.toARGB32()));
-                      }
-                      if (!dialogCtx.mounted) return;
-                      Navigator.pop(dialogCtx);
-                      _carregar();
-                    } on ArgumentError {
-                      if (!dialogCtx.mounted) return;
-                      ScaffoldMessenger.of(dialogCtx).showSnackBar(SnackBar(content: Text(l10n.perfilDuplicado)));
-                    }
-                  },
+                  onPressed: aGuardar
+                      ? null
+                      : () async {
+                          if (aGuardar) return;
+                          final nome = nomeController.text.trim();
+                          if (nome.isEmpty) return;
+                          aGuardar = true;
+                          setDialogState(() {});
+                          try {
+                            if (perfil == null) {
+                              await ProfileService.instance.criarPerfil(nome: nome, emoji: emojiSel, cor: corSel.toARGB32());
+                              if (!dialogCtx.mounted) return;
+                              ScaffoldMessenger.of(dialogCtx).showSnackBar(SnackBar(content: Text(l10n.perfilCriado)));
+                            } else {
+                              await ProfileService.instance.atualizarPerfil(perfil.copyWith(nome: nome, emoji: emojiSel, cor: corSel.toARGB32()));
+                            }
+                            if (!dialogCtx.mounted) return;
+                            Navigator.pop(dialogCtx);
+                            _carregar();
+                          } on ArgumentError {
+                            if (!dialogCtx.mounted) return;
+                            ScaffoldMessenger.of(dialogCtx).showSnackBar(SnackBar(content: Text(l10n.perfilDuplicado)));
+                          } catch (e) {
+                            // Inclui erros UNIQUE da BD não apanhados pela pré-verificação.
+                            if (!dialogCtx.mounted) return;
+                            final duplicado = e.toString().toUpperCase().contains('UNIQUE');
+                            ScaffoldMessenger.of(dialogCtx).showSnackBar(
+                              SnackBar(content: Text(duplicado ? l10n.perfilDuplicado : l10n.erroGuardar)),
+                            );
+                          } finally {
+                            aGuardar = false;
+                            if (dialogCtx.mounted) setDialogState(() {});
+                          }
+                        },
                   child: Text(perfil == null ? l10n.criar : l10n.gravar),
                 ),
               ],
@@ -246,6 +263,7 @@ class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
     final pinController = TextEditingController();
     String? erro;
     bool oculto = false;
+    bool aGuardar = false;
 
     showDialog(
       context: context,
@@ -286,17 +304,30 @@ class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
               actions: [
                 TextButton(onPressed: () => Navigator.pop(dialogCtx), child: Text(l10n.cancelar)),
                 ElevatedButton(
-                  onPressed: () async {
-                    final pin = pinController.text;
-                    if (pin.length != 4) {
-                      setDialogState(() { erro = l10n.pinInvalido; });
-                      return;
-                    }
-                    await SecurityService.definirPin(perfil, pin);
-                    if (!dialogCtx.mounted) return;
-                    Navigator.pop(dialogCtx);
-                    _carregar();
-                  },
+                  onPressed: aGuardar
+                      ? null
+                      : () async {
+                          if (aGuardar) return;
+                          final pin = pinController.text;
+                          if (pin.length != 4) {
+                            setDialogState(() { erro = l10n.pinInvalido; });
+                            return;
+                          }
+                          aGuardar = true;
+                          setDialogState(() { erro = null; });
+                          try {
+                            await SecurityService.definirPin(perfil, pin);
+                            if (!dialogCtx.mounted) return;
+                            Navigator.pop(dialogCtx);
+                            _carregar();
+                          } catch (e) {
+                            if (!dialogCtx.mounted) return;
+                            setDialogState(() {
+                              erro = l10n.erroGuardar;
+                              aGuardar = false;
+                            });
+                          }
+                        },
                   child: Text(l10n.gravar),
                 ),
               ],
@@ -312,70 +343,88 @@ class _GestaoPerfisPageState extends State<GestaoPerfisPage> {
   // ------------------------------------------------------------------
 
   Future<void> _confirmarEliminar(Perfil perfil) async {
+    // Guarda contra duplo toque / fluxos de eliminação concorrentes.
+    if (_aEliminar) return;
+    _aEliminar = true;
     final l10n = L10n.of(context);
-    final perfis = await ProfileService.instance.listarPerfis();
-    if (perfis.length <= 1) {
+    try {
+      final perfis = await ProfileService.instance.listarPerfis();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.ultimoPerfil)));
-      return;
-    }
+      if (perfis.length <= 1) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.ultimoPerfil)));
+        return;
+      }
 
-    if (!mounted) return;
-    // 1.ª confirmação
-    final primeira = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(l10n.eliminarPerfil),
-        content: Text(l10n.confirmarEliminarPerfil(perfil.nome)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.cancelar)),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(l10n.apagar),
-          ),
-        ],
-      ),
-    );
-    if (primeira != true || !mounted) return;
-
-    // 2.ª confirmação: escrever o nome do perfil
-    final controller = TextEditingController();
-    final segunda = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(l10n.eliminarPerfil),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('${l10n.escolherPerfil} "${perfil.nome}"'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              decoration: InputDecoration(labelText: perfil.nome, border: const OutlineInputBorder()),
+      // 1.ª confirmação
+      var aFecharPrimeira = false;
+      final primeira = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(l10n.eliminarPerfil),
+          content: Text(l10n.confirmarEliminarPerfil(perfil.nome)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.cancelar)),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              onPressed: () {
+                if (aFecharPrimeira) return;
+                aFecharPrimeira = true;
+                Navigator.pop(ctx, true);
+              },
+              child: Text(l10n.apagar),
             ),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.cancelar)),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, controller.text.trim() == perfil.nome),
-            child: Text(l10n.apagar),
-          ),
-        ],
-      ),
-    );
-    if (segunda != true || !mounted) return;
+      );
+      if (primeira != true || !mounted) return;
 
-    try {
+      // 2.ª confirmação: escrever o nome do perfil
+      final controller = TextEditingController();
+      var aFecharSegunda = false;
+      final segunda = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(l10n.eliminarPerfil),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('${l10n.escolherPerfil} "${perfil.nome}"'),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                decoration: InputDecoration(labelText: perfil.nome, border: const OutlineInputBorder()),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.cancelar)),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              onPressed: () {
+                if (aFecharSegunda) return;
+                aFecharSegunda = true;
+                Navigator.pop(ctx, controller.text.trim() == perfil.nome);
+              },
+              child: Text(l10n.apagar),
+            ),
+          ],
+        ),
+      );
+      if (segunda != true || !mounted) return;
+
+      // O service trata de fechar/apagar a BD com segurança e, se o perfil
+      // eliminado era o ativo, troca o perfil ativo e publica os notifiers
+      // (diaCorte + perfilAtivo) para a UI reconstruir com o novo perfil.
       await ProfileService.instance.eliminarPerfil(perfil.id!);
       if (!mounted) return;
+      await _carregar();
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.perfilEliminado)));
-      _carregar();
     } on StateError {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.ultimoPerfil)));
+    } finally {
+      _aEliminar = false;
     }
   }
 }

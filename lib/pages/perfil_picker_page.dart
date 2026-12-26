@@ -20,6 +20,7 @@ class PerfilPickerPage extends StatefulWidget {
 class _PerfilPickerPageState extends State<PerfilPickerPage> {
   List<Perfil> _perfis = [];
   bool _aCarregar = true;
+  bool _aSelecionar = false;
 
   @override
   void initState() {
@@ -34,17 +35,36 @@ class _PerfilPickerPageState extends State<PerfilPickerPage> {
   }
 
   Future<void> _selecionar(Perfil perfil) async {
-    if (perfil.temPin) {
-      final ok = await _pedirPin(perfil);
-      if (!ok) return;
+    if (_aSelecionar) return;
+    setState(() { _aSelecionar = true; });
+    try {
+      if (perfil.temPin) {
+        final ok = await _pedirPin(perfil);
+        if (!ok) return;
+      }
+      if (!mounted) return;
+
+      // Ordem corrigida: lê o diaCorte do perfil selecionado pelo id ANTES
+      // de o ativar; depois ativa o perfil (BD + pref) e publica
+      // diaCorteNotifier ANTES de perfilAtivoNotifier, para o HomeSwitcher
+      // nascer já com o corte certo (ver selecionarPerfil em app_state.dart).
+      await selecionarPerfil(
+        perfil: perfil,
+        lerDiaCorte: SettingsService.getDiaCorteDoPerfil,
+        definirPerfilAtivo: ProfileService.instance.definirPerfilAtivo,
+      );
+      if (mounted) Navigator.pop(context, true);
+    } catch (_) {
+      if (!mounted) return;
+      final l10n = L10n.of(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l10n.erroSelecionarPerfil)),
+      );
+    } finally {
+      if (mounted) {
+        setState(() { _aSelecionar = false; });
+      }
     }
-    await ProfileService.instance.definirPerfilAtivo(perfil.id!);
-    perfilAtivoNotifier.value = perfil;
-    // MULTI-PERFIL: recarrega definições específicas do perfil (dia de corte
-    // alimenta os cálculos de ciclo em main.dart).
-    final diaCorte = await SettingsService.getDiaCorte();
-    diaCorteNotifier.value = diaCorte;
-    if (mounted) Navigator.pop(context, true);
   }
 
   Future<bool> _pedirPin(Perfil perfil) async {
@@ -102,7 +122,7 @@ class _PerfilPickerPageState extends State<PerfilPickerPage> {
 
     return InkWell(
       borderRadius: BorderRadius.circular(20),
-      onTap: () => _selecionar(perfil),
+      onTap: _aSelecionar ? null : () => _selecionar(perfil),
       child: Column(
         children: [
           Stack(

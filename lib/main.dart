@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:sqflite/sqflite.dart';
 import 'database_helper.dart';
 import 'nova_categoria_page.dart';
 import 'despesas_fixas_page.dart';
@@ -21,6 +20,11 @@ import 'pages/perfil_picker_page.dart';
 import 'pages/gestao_perfis_page.dart';
 import 'services/update_service.dart';
 import 'widgets/update_dialog.dart';
+import 'utils/csv_backup.dart';
+import 'utils/cycle_math.dart' as cycle;
+import 'utils/dashboard_math.dart';
+import 'utils/money.dart';
+import 'utils/transaction_rules.dart';
 
 final ValueNotifier<ThemeMode> temaNotifier = ValueNotifier(ThemeMode.light);
 final ValueNotifier<Color> corNotifier = ValueNotifier(Colors.teal);
@@ -44,11 +48,7 @@ void main() async {
   // MULTI-PERFIL: migração idempotente (cria perfil 'Principal' ligado ao
   // financas.db original na primeira execução) + carregamento do ativo.
   await MigrationService.migrar();
-  final perfilAtivo = await ProfileService.instance.carregarPerfilAtivo();
-  perfilAtivoNotifier.value = perfilAtivo;
-  if (perfilAtivo != null) {
-    diaCorteNotifier.value = await SettingsService.getDiaCorte();
-  }
+  await ProfileService.instance.carregarNotifiersDoPerfilAtivo();
 
   runApp(const FinancasApp());
 }
@@ -139,12 +139,28 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
   List<String> _categorias = ['Geral'];
   List<Map<String, dynamic>> _movimentos = [];
 
-  Map<String, double> _resumo = {'saldo': 0.0, 'receitas': 0.0, 'despesas': 0.0, 'poupanca_mes': 0.0, 'poupanca_total': 0.0};
-  Map<String, double> _dadosGrafico = {};
-  Map<String, double> _limitesCategorias = {};
-  double _impactoFixasPendentes = 0.0;
+  int _saldoCents = 0;
+  int _receitasCents = 0;
+  int _despesasCents = 0;
+  int _poupancaMesCents = 0;
+  int _mealheiroTotalCents = 0;
+  Map<String, int> _dadosGraficoCents = {};
+  Map<String, int> _limitesCategoriasCents = {};
+  Map<String, int> _pendentesFixasPorCategoriaCents = {};
+  int _outrasPendentesImpactoCents = 0;
+  int _impactoFixasPendentesCents = 0;
 
   DateTime _mesAtual = DateTime.now();
+
+  /// Token de sequência para descartar respostas antigas de [_carregarDados]
+  /// (navegação rápida entre meses / cargas concorrentes).
+  int _carregarSeq = 0;
+
+  Future<void>? _inicioEmAndamento;
+  bool _inicioPendente = false;
+  bool _importando = false;
+  bool _exportando = false;
+  bool _formularioMovimentoAberto = false;
 
   final List<Color> _opcoesCores = [
     Colors.teal, Colors.green, Colors.blue, Colors.indigo,
@@ -158,24 +174,67 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     _iniciarApp();
   }
 
-  void _ajustarMesAtualParaCiclo() {
-    final agora = DateTime.now();
-    final diaCorte = diaCorteNotifier.value;
-    if (agora.day < diaCorte) {
-      _mesAtual = DateTime(agora.year, agora.month - 1, 1);
-    } else {
-      _mesAtual = DateTime(agora.year, agora.month, 1);
-    }
+  @override
+  void dispose() {
+    _pageController.dispose();
+    _pesquisaController.dispose();
+    _descController.dispose();
+    _valorController.dispose();
+    super.dispose();
+  }
+
+  String _fmtCents(int cents) => (cents / 100).toStringAsFixed(2);
+
+  String _valorInputFromCents(int cents) {
+    final negative = cents < 0;
+    final abs = cents.abs();
+    final integerPart = abs ~/ 100;
+    final fraction = abs % 100;
+    final prefix = negative ? '-' : '';
+    if (fraction == 0) return '$prefix$integerPart';
+    return '$prefix$integerPart.${fraction.toString().padLeft(2, '0')}';
+  }
+
+  String _categoriaPadrao() {
+    if (_categorias.contains('Geral')) return 'Geral';
+    if (_categorias.isNotEmpty) return _categorias.first;
+    return 'Geral';
+  }
+
+  void _mostrarMensagem(String texto) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(texto)),
+    );
+  }
+
+  /// Início do ciclo cujo mês/ano é [_mesAtual], com o dia de corte limitado
+  /// ao tamanho do mês.
+  DateTime _inicioCicloDoMes(DateTime mes, int diaCorte) {
+    final year = mes.year;
+    final month = mes.month;
+    final last = cycle.daysInMonth(year, month);
+    final day = diaCorte < 1 ? 1 : (diaCorte > last ? last : diaCorte);
+    return DateTime(year, month, day);
+  }
+
+  void _ajustarMesAtualParaCiclo({int? diaCorte}) {
+    final cutoff = diaCorte ?? diaCorteNotifier.value;
+    final inicio = cycle.cycleStart(DateTime.now(), cutoff);
+    _mesAtual = DateTime(inicio.year, inicio.month, 1);
   }
 
   String _getMesAnoFormatado() {
     final l10n = L10n.of(context);
-    int diaCorte = diaCorteNotifier.value;
-    DateTime inicio = DateTime(_mesAtual.year, _mesAtual.month, diaCorte);
-    DateTime fim = DateTime(_mesAtual.year, _mesAtual.month + 1, diaCorte).subtract(const Duration(days: 1));
+    final diaCorte = diaCorteNotifier.value;
+    final inicio = _inicioCicloDoMes(_mesAtual, diaCorte);
+    final range = cycle.cycleRange(inicio, diaCorte);
+    // Aritmética de calendário (não Duration) para não errar o dia em
+    // transições DST (ex.: Europe/Lisbon 2026-03-29).
+    final fim = cycle.previousCalendarDay(range.endExclusive);
 
-    String mesInicio = l10n.meses[inicio.month - 1];
-    String mesFim = l10n.meses[fim.month - 1];
+    final mesInicio = l10n.meses[inicio.month - 1];
+    final mesFim = l10n.meses[fim.month - 1];
 
     if (diaCorte == 1) {
       return '$mesInicio ${inicio.year}';
@@ -184,16 +243,70 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     }
   }
 
-  Future<void> _iniciarApp() async {
-    await DatabaseHelper.instance.processarDespesasFixas(diaCorteNotifier.value);
-    await DatabaseHelper.instance.processarSaldosAnteriores(diaCorteNotifier.value);
-    await _carregarDados();
+  /// Evita execuções concorrentes de `_iniciarApp`. Se for pedido enquanto
+  /// uma execução está em curso, agenda uma única reexecução no fim.
+  Future<void> _iniciarApp() {
+    if (!mounted) return Future<void>.value();
+    final atual = _inicioEmAndamento;
+    if (atual != null) {
+      _inicioPendente = true;
+      return atual;
+    }
+    final future = _executarInicioApp();
+    _inicioEmAndamento = future;
+    future.whenComplete(() {
+      if (identical(_inicioEmAndamento, future)) {
+        _inicioEmAndamento = null;
+      }
+      if (_inicioPendente) {
+        _inicioPendente = false;
+        if (mounted) {
+          unawaited(_iniciarApp());
+        }
+      }
+    });
+    return future;
+  }
+
+  Future<void> _executarInicioApp() async {
+    if (!mounted) return;
+    final helper = DatabaseHelper.instance;
+    try {
+      // Sincroniza o dia de corte com as definições estritas do perfil ativo
+      // (o perfil já foi publicado pelo ProfileService/selecionarPerfil).
+      var diaCorte = diaCorteNotifier.value;
+      try {
+        final corteAtivo = await SettingsService.getDiaCorte();
+        if (corteAtivo != diaCorte) {
+          diaCorte = corteAtivo;
+          diaCorteNotifier.value = corteAtivo;
+        }
+      } catch (_) {
+        // Mantém o valor em memória.
+      }
+      // Alinhar _mesAtual com o ciclo do perfil ativo após sincronizar o corte.
+      _ajustarMesAtualParaCiclo(diaCorte: diaCorte);
+      // Ordem coerente: materializar contas fixas e só depois arrastar saldo.
+      await helper.processarDespesasFixas(diaCorte);
+      await helper.processarSaldosAnteriores(diaCorte);
+      await _carregarDados();
+    } catch (e, st) {
+      debugPrint('Erro ao carregar dados da app: $e\n$st');
+      if (mounted) {
+        _mostrarMensagem(L10n.of(context).erroCarregarDados);
+      }
+    }
+
     // AUTO-UPDATE: apenas Android. A verificação automática corre no máximo
     // uma vez por sessão e respeita o intervalo/versão ignorada persistidos
     // em SettingsService (a verificação manual ignora sempre estes limites).
     if (UpdateService.isPlatformSupported) {
-      await UpdateService.carregarVersaoLocal();
-      _verificarAtualizacoes(silencioso: true);
+      try {
+        await UpdateService.carregarVersaoLocal();
+        await _verificarAtualizacoes(silencioso: true);
+      } catch (e, st) {
+        debugPrint('Erro ao verificar atualizações: $e\n$st');
+      }
     }
   }
 
@@ -256,41 +369,130 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
   }
 
   Future<void> _carregarDados() async {
-    int diaCorte = diaCorteNotifier.value;
-    DateTime dataInicioDt = DateTime(_mesAtual.year, _mesAtual.month, diaCorte);
-    DateTime dataFimDt = DateTime(_mesAtual.year, _mesAtual.month + 1, diaCorte).subtract(const Duration(seconds: 1));
+    final seq = ++_carregarSeq;
+    final helper = DatabaseHelper.instance;
+    final diaCorte = diaCorteNotifier.value;
+    final inicio = _inicioCicloDoMes(_mesAtual, diaCorte);
+    final range = cycle.cycleRange(inicio, diaCorte);
 
-    String dataInicioStr = dataInicioDt.toIso8601String();
-    String dataFimStr = dataFimDt.toIso8601String();
-
-    final movimentos = await DatabaseHelper.instance.readAllTransactions(dataInicioStr, dataFimStr);
-    final resumo = await DatabaseHelper.instance.getResumo(dataInicioStr, dataFimStr);
-    final categoriasBD = await DatabaseHelper.instance.getCategorias();
-    _limitesCategorias = {for (var c in categoriasBD) c['nome'] as String: (c['limite'] ?? 0.0) as double};
-    final dadosGrafico = await DatabaseHelper.instance.getDespesasPorCategoria(dataInicioStr, dataFimStr);
-    final impactoFixas = await DatabaseHelper.instance.getImpactoContasFixasPendentes(dataInicioDt, dataFimDt, diaCorte);
-
-    // MULTI-PERFIL: poupança inicial é uma definição por perfil.
+    final movimentos =
+        await helper.readTransactionsRange(range.start, range.endExclusive);
+    final resumo =
+        await helper.getResumoRange(range.start, range.endExclusive);
+    final categoriasBD = await helper.getCategorias();
+    final dadosGraficoDb =
+        await helper.getDespesasPorCategoriaRange(range.start, range.endExclusive);
+    final pendentes =
+        await helper.getContasFixasPendentes(range.start, diaCorte);
     final poupancaInicial = await SettingsService.getPoupancaInicial();
-    resumo['poupanca_total'] = (resumo['poupanca_total'] ?? 0.0) + poupancaInicial;
 
+    final limitesCents = <String, int>{
+      for (final c in categoriasBD)
+        if (c['nome'] is String)
+          c['nome'] as String: centsFromDb(c['limite']),
+    };
+    final dadosGraficoCents = <String, int>{
+      for (final entry in dadosGraficoDb.entries)
+        entry.key: centsFromDb(entry.value),
+    };
+
+    final receitasCents = centsFromDb(resumo['receitas']);
+    final despesasCents = centsFromDb(resumo['despesas']);
+    final saldoCents = centsFromDb(resumo['saldo']);
+    final poupancaMesCents = centsFromDb(resumo['poupanca_mes']);
+    final poupancaGlobalCents = centsFromDb(resumo['poupanca_total']);
+    final mealheiroCents = mealheiroTotalCents(
+      poupancaInicialCents: centsFromDb(poupancaInicial),
+      poupancaGlobalLiquidaCents: poupancaGlobalCents,
+    );
+
+    final categorias = categoriasBD
+        .map((c) => c['nome'])
+        .whereType<String>()
+        .toList(growable: false);
+    final categoriasFinais = categorias.isEmpty ? <String>['Geral'] : categorias;
+    final categoriaAnterior = _categoriaSelecionada;
+
+    if (!mounted || seq != _carregarSeq) return;
     setState(() {
       _movimentos = movimentos;
-      _resumo = resumo;
-      _dadosGrafico = dadosGrafico;
-      _impactoFixasPendentes = impactoFixas;
-      _categorias = categoriasBD.map((c) => c['nome'] as String).toList();
-      if (_categorias.isEmpty) _categorias = ['Geral'];
-      if (!_categorias.contains(_categoriaSelecionada)) _categoriaSelecionada = _categorias.first;
+      _saldoCents = saldoCents;
+      _receitasCents = receitasCents;
+      _despesasCents = despesasCents;
+      _poupancaMesCents = poupancaMesCents;
+      _mealheiroTotalCents = mealheiroCents;
+      _dadosGraficoCents = dadosGraficoCents;
+      _limitesCategoriasCents = limitesCents;
+      _pendentesFixasPorCategoriaCents = pendentes.despesasPorCategoriaCents;
+      _outrasPendentesImpactoCents = pendentes.outrasImpactoCents;
+      _impactoFixasPendentesCents = pendentes.impactoCents;
+      _categorias = List<String>.from(categoriasFinais);
+      if (!_categorias.contains(categoriaAnterior)) {
+        _categoriaSelecionada = _categoriaPadrao();
+      }
     });
   }
 
-  Future<void> _apagarMovimento(int id) async {
-    await DatabaseHelper.instance.deleteTransaction(id);
-    _carregarDados();
+  /// Confirma e apaga um movimento, recalcula o saldo anterior e recarrega.
+  /// Devolve true se apagou.
+  Future<bool> _confirmarEApagarMovimento(
+    BuildContext sheetContext,
+    DatabaseHelper helper,
+    Map<String, dynamic> mov,
+  ) async {
+    final l10n = L10n.of(sheetContext);
+    if (isDerivedCarryRow(mov)) {
+      _mostrarMensagem(l10n.movimentoAutomaticoNaoEditavel);
+      return false;
+    }
+    final idRaw = mov['id'];
+    if (idRaw is! num) return false;
+
+    final confirmar = await showDialog<bool>(
+      context: sheetContext,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(l10n.apagar),
+        content: Text(l10n.confirmarApagarMovimento),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(l10n.cancelar),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(l10n.apagar),
+          ),
+        ],
+      ),
+    );
+    if (confirmar != true) return false;
+
+    try {
+      await helper.deleteTransaction(idRaw.toInt());
+    } on DerivedCarryException catch (e) {
+      _mostrarMensagem(e.toString());
+      return false;
+    } catch (e, st) {
+      debugPrint('Erro ao apagar movimento: $e\n$st');
+      _mostrarMensagem(l10n.erroGuardar);
+      return false;
+    }
+
+    try {
+      await helper.processarSaldosAnteriores(diaCorteNotifier.value);
+    } catch (e, st) {
+      debugPrint('Erro ao recalcular saldo anterior: $e\n$st');
+    }
+    await _carregarDados();
+    return true;
   }
 
   Future<void> _importarDeCSV(BuildContext context) async {
+    if (_importando) return;
     final l10n = L10n.of(context);
     // MULTI-PERFIL: a importação afeta apenas o perfil ativo — pedir confirmação.
     final perfil = perfilAtivoNotifier.value;
@@ -308,185 +510,178 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
       ),
     );
     if (confirmar != true) return;
+    if (_importando) return;
+
+    final List<PlatformFile> result;
     try {
-      List<PlatformFile> result = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['csv']);
-
-      if (result.isNotEmpty && result.single.path != null) {
-        final file = File(result.single.path!);
-        final content = await file.readAsString();
-        final linhas = content.split('\n');
-
-        if (linhas.isEmpty) return;
-
-        // ── Validação: garante que o ficheiro tem pelo menos 1 linha de dados ──
-        int linhasDados = 0;
-        for (int i = 1; i < linhas.length; i++) {
-          final l = linhas[i].trim();
-          if (l.isNotEmpty && l.split(';').length >= 5) linhasDados++;
-        }
-        if (linhasDados == 0) {
-          if (!context.mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.erroImportar)));
-          return;
-        }
-
-        // ── 1ª fase: aplicar definições globais (fora da transação BD) ──
-        final prefs = await SharedPreferences.getInstance();
-        for (int i = 1; i < linhas.length; i++) {
-          final linha = linhas[i].trim();
-          if (linha.isEmpty) continue;
-          final colunas = linha.split(';');
-          if (colunas.length < 5 || colunas[0] != 'META') continue;
-          switch (colunas[1]) {
-            case 'PoupancaInicial':
-              await SettingsService.setPoupancaInicial(double.tryParse(colunas[4].replaceAll(',', '.')) ?? 0.0);
-              break;
-            case 'IsDarkMode':
-              final isDark = colunas[4] == 'true';
-              await prefs.setBool('isDarkMode', isDark);
-              temaNotifier.value = isDark ? ThemeMode.dark : ThemeMode.light;
-              break;
-            case 'AppColor':
-              final corValor = int.tryParse(colunas[4]) ?? Colors.teal.toARGB32();
-              await prefs.setInt('appColor', corValor);
-              corNotifier.value = Color(corValor);
-              break;
-            case 'DiaCorte':
-              final dia = int.tryParse(colunas[4]) ?? 1;
-              await SettingsService.setDiaCorte(dia);
-              diaCorteNotifier.value = dia;
-              break;
-          }
-        }
-
-        // ── 2ª fase: limpar dados do perfil e reinserir — tudo dentro de uma transação ──
-        int contador = 0;
-        final db = await DatabaseHelper.instance.database;
-        await DatabaseHelper.instance.limparDadosDoPerfil();
-
-        await db.transaction((txn) async {
-          for (int i = 1; i < linhas.length; i++) {
-            final linha = linhas[i].trim();
-            if (linha.isEmpty) continue;
-
-            final colunas = linha.split(';');
-            if (colunas.length >= 5) {
-              if (colunas[0] == 'META') {
-                switch (colunas[1]) {
-                  case 'CategoriaLimite':
-                    final nomeCat = colunas[2];
-                    final limiteCat = double.tryParse(colunas[4].replaceAll(',', '.')) ?? 0.0;
-                    await txn.insert('categorias', {'nome': nomeCat, 'limite': limiteCat},
-                        conflictAlgorithm: ConflictAlgorithm.ignore);
-                    break;
-                  case 'Recorrente':
-                    final categoriaRec = colunas[2];
-                    final descricaoRec = colunas[3];
-                    final partes = colunas[4].split('|');
-                    if (partes.length >= 3) {
-                      final valorRec = double.tryParse(partes[0]) ?? 0.0;
-                      final tipoRec = partes[1];
-                      final diaRec = int.tryParse(partes[2]) ?? 1;
-                      String? dataEspecificaRec;
-                      if (partes.length >= 4 && partes[3].isNotEmpty) {
-                        dataEspecificaRec = partes[3];
-                      }
-                      await txn.insert('recurring_tasks', {
-                        'valor': valorRec, 'tipo': tipoRec, 'categoria': categoriaRec,
-                        'descricao': descricaoRec, 'dia_do_mes': diaRec,
-                        'data_especifica': dataEspecificaRec, 'ultimo_mes_processado': '',
-                      });
-                    }
-                    break;
-                  case 'Dicionario':
-                    final categoriaDic = colunas[2];
-                    final palavraDic = colunas[4];
-                    await txn.insert('dictionary', {'palavra_chave': palavraDic, 'categoria': categoriaDic});
-                    break;
-                }
-                continue;
-              }
-
-              final dataStr = colunas[0];
-              final tipo = colunas[1];
-              final categoria = colunas[2];
-              final descricao = colunas[3];
-              final valorStr = colunas[4].replaceAll(',', '.');
-              final valor = double.tryParse(valorStr) ?? 0.0;
-
-              String dataEfetiva = dataStr;
-              if (!dataEfetiva.contains('T')) {
-                dataEfetiva = '${dataEfetiva}T12:00:00.000';
-              }
-
-              await txn.insert('transactions', {
-                'valor': valor, 'tipo': tipo, 'categoria': categoria,
-                'descricao': descricao, 'data_efetiva': dataEfetiva,
-              });
-
-              await txn.insert('categorias', {'nome': categoria},
-                  conflictAlgorithm: ConflictAlgorithm.ignore);
-              contador++;
-            }
-          }
-        });
-
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$contador ${l10n.restauradosSucesso}')));
-        await DatabaseHelper.instance.processarSaldosAnteriores(diaCorteNotifier.value);
-        _carregarDados();
+      result = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+      );
+    } catch (e, st) {
+      debugPrint('Erro ao abrir ficheiro CSV: $e\n$st');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.erroImportar)),
+        );
       }
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.erroImportar)));
+      return;
+    }
+    if (result.isEmpty || result.single.path == null) return;
+
+    _importando = true;
+    if (mounted) setState(() {});
+    try {
+      final file = File(result.single.path!);
+      final content = await file.readAsString();
+
+      // Validação completa em memória antes de tocar na BD/preferências.
+      final BackupImportData data;
+      try {
+        data = decodeBackupCsv(content);
+      } on BackupFormatException catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('${l10n.erroImportar}\n$e')),
+          );
+        }
+        return;
+      } catch (e, st) {
+        debugPrint('Erro ao validar backup: $e\n$st');
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(l10n.erroImportar)),
+          );
+        }
+        return;
+      }
+
+      final helper = DatabaseHelper.instance;
+      final prefs = await SharedPreferences.getInstance();
+      final perfilId = ProfileService.instance.perfilAtivo?.id ?? perfil?.id;
+      final oldIsDark = prefs.getBool('isDarkMode') ?? false;
+      final oldColor = prefs.getInt('appColor') ?? Colors.teal.toARGB32();
+      final oldDiaCorte = diaCorteNotifier.value;
+      final oldPoupancaInicial = await SettingsService.getPoupancaInicial();
+
+      // 1) Importação atómica na BD (commit único).
+      await helper.importarBackupAtomicamente(data);
+
+      // 2) Definições só depois do commit, com rollback em caso de falha.
+      var diaCorteFinal = oldDiaCorte;
+      var erroDefinicoes = false;
+      try {
+        final novoDiaCorte = data.settings.diaCorte ?? oldDiaCorte;
+        final novaPoupancaCents =
+            data.settings.poupancaInicialCents ?? centsFromDb(oldPoupancaInicial);
+        final novoIsDark = data.settings.isDarkMode ?? oldIsDark;
+        final novaCor = data.settings.appColor ?? oldColor;
+
+        await prefs.setBool('isDarkMode', novoIsDark);
+        await prefs.setInt('appColor', novaCor);
+        if (perfilId != null) {
+          await SettingsService.setDiaCorteDoPerfil(perfilId, novoDiaCorte);
+          await SettingsService.setPoupancaInicialDoPerfil(
+            perfilId,
+            dbValueFromCents(novaPoupancaCents),
+          );
+        } else {
+          await SettingsService.setDiaCorte(novoDiaCorte);
+          await SettingsService.setPoupancaInicial(
+            dbValueFromCents(novaPoupancaCents),
+          );
+        }
+        diaCorteFinal = novoDiaCorte;
+        temaNotifier.value = novoIsDark ? ThemeMode.dark : ThemeMode.light;
+        corNotifier.value = Color(novaCor);
+      } catch (e, st) {
+        debugPrint('Erro ao aplicar definições do backup: $e\n$st');
+        erroDefinicoes = true;
+        try {
+          await prefs.setBool('isDarkMode', oldIsDark);
+          await prefs.setInt('appColor', oldColor);
+          if (perfilId != null) {
+            await SettingsService.setDiaCorteDoPerfil(perfilId, oldDiaCorte);
+            await SettingsService.setPoupancaInicialDoPerfil(
+              perfilId,
+              oldPoupancaInicial,
+            );
+          } else {
+            await SettingsService.setDiaCorte(oldDiaCorte);
+            await SettingsService.setPoupancaInicial(oldPoupancaInicial);
+          }
+        } catch (rollbackError) {
+          debugPrint('Falha ao restaurar definições: $rollbackError');
+        }
+        temaNotifier.value = oldIsDark ? ThemeMode.dark : ThemeMode.light;
+        corNotifier.value = Color(oldColor);
+        diaCorteFinal = oldDiaCorte;
+      }
+
+      // 3) Recalcular saldo anterior com o cutoff final e sincronizar a UI.
+      await helper.processarSaldosAnteriores(diaCorteFinal);
+      diaCorteNotifier.value = diaCorteFinal;
+      _ajustarMesAtualParaCiclo(diaCorte: diaCorteFinal);
+      await _carregarDados();
+
+      if (context.mounted) {
+        final aviso = erroDefinicoes
+            ? '\n${l10n.backupRestauradoAvisoDefinicoes}'
+            : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${data.transacoes.length} ${l10n.restauradosSucesso}$aviso',
+            ),
+          ),
+        );
+      }
+    } catch (e, st) {
+      debugPrint('Erro ao importar backup: $e\n$st');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.erroImportar)),
+        );
+      }
+    } finally {
+      _importando = false;
+      if (mounted) setState(() {});
     }
   }
 
   Future<void> _exportarParaCSV(BuildContext context) async {
+    if (_exportando) return;
+    _exportando = true;
     final l10n = L10n.of(context);
     try {
-      final todosMovimentos = await DatabaseHelper.instance.readAllTransactions('', '');
+      final helper = DatabaseHelper.instance;
+      final todosMovimentos = await helper.readAllTransactions('', '');
       final prefs = await SharedPreferences.getInstance();
       // MULTI-PERFIL: exportação reflete apenas o perfil ativo (tema/cor continuam globais).
       final poupancaInicial = await SettingsService.getPoupancaInicial();
       final isDark = prefs.getBool('isDarkMode') ?? false;
       final appColor = prefs.getInt('appColor') ?? Colors.teal.toARGB32();
       final diaCorte = diaCorteNotifier.value;
+      final categorias = await helper.getCategorias();
+      final recorrentes = await helper.getRecurringTasks();
+      final dicionario = await helper.getDictionaryEntries();
+      final ocorrencias = await helper.getRecurringOccurrences();
 
-      List<List<dynamic>> linhas = [];
-      linhas.add(["Data", "Tipo", "Categoria", "Descrição", "Valor"]);
-      linhas.add(["META", "PoupancaInicial", "", "", poupancaInicial.toString().replaceAll('.', ',')]);
-      linhas.add(["META", "IsDarkMode", "", "", isDark.toString()]);
-      linhas.add(["META", "AppColor", "", "", appColor.toString()]);
-      linhas.add(["META", "DiaCorte", "", "", diaCorte.toString()]);
+      final resultadoBackup = encodeBackupCsvReport(
+        BackupExportData(
+          categorias: categorias,
+          dicionario: dicionario,
+          tarefasRecorrentes: recorrentes,
+          ocorrencias: ocorrencias,
+          transacoes: todosMovimentos,
+          poupancaInicial: poupancaInicial,
+          isDarkMode: isDark,
+          appColor: appColor,
+          diaCorte: diaCorte,
+        ),
+      );
+      final csv = resultadoBackup.csv;
 
-      final categorias = await DatabaseHelper.instance.getCategorias();
-      for (var cat in categorias) {
-        final limite = (cat['limite'] ?? 0.0) as double;
-        if (limite > 0) {
-          linhas.add(["META", "CategoriaLimite", cat['nome'], "", limite.toString().replaceAll('.', ',')]);
-        }
-      }
-
-      final recorrentes = await DatabaseHelper.instance.getRecurringTasks();
-      for (var t in recorrentes) {
-        linhas.add(["META", "Recorrente", t['categoria'], t['descricao'], "${t['valor']}|${t['tipo']}|${t['dia_do_mes']}|${t['data_especifica'] ?? ''}"]);
-      }
-
-      final db = await DatabaseHelper.instance.database;
-      final dicionario = await db.query('dictionary');
-      for (var d in dicionario) {
-        linhas.add(["META", "Dicionario", d['categoria'], "", d['palavra_chave']]);
-      }
-
-      for (var mov in todosMovimentos) {
-        linhas.add([
-          mov['data_efetiva'].toString().split('T')[0], mov['tipo'], mov['categoria'],
-          mov['descricao'], mov['valor'].toString().replaceAll('.', ','),
-        ]);
-      }
-
-      String csv = linhas.map((linha) => linha.join(';')).join('\n');
       final dir = await getTemporaryDirectory();
       // MULTI-PERFIL: nome do ficheiro inclui o perfil ativo.
       final perfil = perfilAtivoNotifier.value;
@@ -496,13 +691,28 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
           .replaceAll(RegExp(r'\s+'), '_');
       final path = '${dir.path}/backup_financas_$nomePerfil.csv';
       final file = File(path);
-      await file.writeAsString(csv);
+      await file.writeAsString(csv, flush: true);
 
       if (!context.mounted) return;
+      if (resultadoBackup.transacoesIgnoradas > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              l10n.backupTransacoesIgnoradas(
+                resultadoBackup.transacoesIgnoradas,
+              ),
+            ),
+          ),
+        );
+      }
       await SharePlus.instance.share(ShareParams(files: [XFile(path)], text: l10n.backupFinancas));
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.erroExportar)));
+    } catch (e, st) {
+      debugPrint('Erro ao exportar backup: $e\n$st');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.erroExportar)));
+      }
+    } finally {
+      _exportando = false;
     }
   }
 
@@ -510,7 +720,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     final l10n = L10n.of(context);
     showDialog(
       context: context,
-      builder: (BuildContext context) {
+      builder: (dialogContext) {
         return AlertDialog(
           title: Text(l10n.escolherCor),
           content: Wrap(
@@ -521,8 +731,8 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                   corNotifier.value = cor;
                   final prefs = await SharedPreferences.getInstance();
                   await prefs.setInt('appColor', cor.toARGB32());
-                  if (!context.mounted) return;
-                  Navigator.pop(context);
+                  if (!dialogContext.mounted) return;
+                  Navigator.pop(dialogContext);
                 },
                 child: CircleAvatar(backgroundColor: cor, radius: 25, child: corNotifier.value == cor ? const Icon(Icons.check, color: Colors.white) : null),
               );
@@ -533,105 +743,229 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     );
   }
 
-  void _mostrarSeletorDiaCorte(BuildContext context) {
-    final l10n = L10n.of(context);
-    final TextEditingController diaController = TextEditingController(text: diaCorteNotifier.value.toString());
-
-    showDialog(
+  Future<void> _mostrarSeletorDiaCorte(BuildContext context) async {
+    final TextEditingController diaController =
+        TextEditingController(text: diaCorteNotifier.value.toString());
+    String? erro;
+    bool guardando = false;
+    await showDialog<void>(
       context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(l10n.diaInicioMes),
-          content: TextField(
-            controller: diaController,
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(labelText: l10n.diaPagamento, border: const OutlineInputBorder()),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: Text(l10n.cancelar)),
-            ElevatedButton(
-              onPressed: () async {
-                int novoDia = int.tryParse(diaController.text) ?? 1;
-                if (novoDia < 1) novoDia = 1;
-                if (novoDia > 31) novoDia = 31;
-                diaCorteNotifier.value = novoDia;
-                // MULTI-PERFIL: grava no prefixo do perfil ativo.
-                await SettingsService.setDiaCorte(novoDia);
-                await DatabaseHelper.instance.processarSaldosAnteriores(novoDia);
-                if (!context.mounted) return;
-                Navigator.pop(context);
-                _ajustarMesAtualParaCiclo();
-                _carregarDados();
-              },
-              child: Text(l10n.gravar),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  void _mostrarAjusteMealheiroInicial(BuildContext context) async {
-    final l10n = L10n.of(context);
-    // MULTI-PERFIL: mealheiro inicial é uma definição por perfil.
-    final valorAtual = await SettingsService.getPoupancaInicial();
-    final TextEditingController valorController = TextEditingController(text: valorAtual.toString());
-
-    if (!context.mounted) return;
-
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(l10n.mealheiroInicial),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(l10n.mealheiroIntro, style: const TextStyle(fontSize: 13, color: Colors.grey)),
-              const SizedBox(height: 15),
-              TextField(
-                controller: valorController,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: InputDecoration(labelText: l10n.valorGuardado, border: const OutlineInputBorder()),
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final l10n = L10n.of(dialogContext);
+            return AlertDialog(
+              title: Text(l10n.diaInicioMes),
+              content: TextField(
+                controller: diaController,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                  labelText: l10n.diaPagamento,
+                  border: const OutlineInputBorder(),
+                  errorText: erro,
+                ),
               ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: Text(l10n.cancelar)),
-            ElevatedButton(
-              onPressed: () async {
-                double novoValor = double.tryParse(valorController.text.replaceAll(',', '.')) ?? 0.0;
-                await SettingsService.setPoupancaInicial(novoValor);
-                if (!context.mounted) return;
-                Navigator.pop(context);
-                _carregarDados();
-              },
-              child: Text(l10n.gravar),
-            ),
-          ],
+              actions: [
+                TextButton(
+                  onPressed: guardando ? null : () => Navigator.pop(dialogContext),
+                  child: Text(l10n.cancelar),
+                ),
+                ElevatedButton(
+                  onPressed: guardando
+                      ? null
+                      : () async {
+                          if (guardando) return;
+                          final texto = diaController.text.trim();
+                          final novoDia = int.tryParse(texto);
+                          if (novoDia == null || novoDia < 1 || novoDia > 31) {
+                            setDialogState(() => erro = l10n.diaInvalido);
+                            return;
+                          }
+                          setDialogState(() {
+                            erro = null;
+                            guardando = true;
+                          });
+                          try {
+                            final helper = DatabaseHelper.instance;
+                            // MULTI-PERFIL: grava no prefixo do perfil ativo.
+                            await SettingsService.setDiaCorte(novoDia);
+                            diaCorteNotifier.value = novoDia;
+                            var erroProcessamento = false;
+                            try {
+                              await helper.processarDespesasFixas(novoDia);
+                              await helper.processarSaldosAnteriores(novoDia);
+                            } catch (e, st) {
+                              erroProcessamento = true;
+                              debugPrint('Erro ao processar dados com novo diaCorte: $e\n$st');
+                            }
+                            if (!dialogContext.mounted) return;
+                            Navigator.pop(dialogContext);
+                            if (!mounted) return;
+                            _ajustarMesAtualParaCiclo(diaCorte: novoDia);
+                            final l10nPagina = L10n.of(context);
+                            await _carregarDados();
+                            if (erroProcessamento && mounted) {
+                              _mostrarMensagem(l10nPagina.erroCarregarDados);
+                            }
+                          } catch (e, st) {
+                            debugPrint('Erro ao guardar diaCorte: $e\n$st');
+                            if (!dialogContext.mounted) return;
+                            setDialogState(() {
+                              erro = L10n.of(dialogContext).erroGuardar;
+                              guardando = false;
+                            });
+                          }
+                        },
+                  child: Text(L10n.of(dialogContext).gravar),
+                ),
+              ],
+            );
+          },
         );
       },
     );
+    diaController.dispose();
   }
 
-  void _mostrarFormularioEditar(BuildContext context, Map<String, dynamic> mov) {
-    final l10n = L10n.of(context);
-    final TextEditingController descEditarController = TextEditingController(text: mov['descricao']);
-    final TextEditingController valorEditarController = TextEditingController(text: mov['valor'].toString());
-    String tipoEditar = mov['tipo'];
-    String categoriaEditar = mov['categoria'];
-    if (!_categorias.contains(categoriaEditar)) categoriaEditar = _categorias.first;
+  Future<void> _mostrarAjusteMealheiroInicial(BuildContext context) async {
+    final valorAtual = await SettingsService.getPoupancaInicial();
+    if (!mounted || !context.mounted) return;
+    final TextEditingController valorController = TextEditingController(
+      text: _valorInputFromCents(centsFromDb(valorAtual)),
+    );
+    String? erro;
+    bool guardando = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final l10n = L10n.of(dialogContext);
+            return AlertDialog(
+              title: Text(l10n.mealheiroInicial),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(l10n.mealheiroIntro, style: const TextStyle(fontSize: 13, color: Colors.grey)),
+                  const SizedBox(height: 15),
+                  TextField(
+                    controller: valorController,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: InputDecoration(
+                      labelText: l10n.valorGuardado,
+                      border: const OutlineInputBorder(),
+                      errorText: erro,
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: guardando ? null : () => Navigator.pop(dialogContext),
+                  child: Text(l10n.cancelar),
+                ),
+                ElevatedButton(
+                  onPressed: guardando
+                      ? null
+                      : () async {
+                          if (guardando) return;
+                          final int cents;
+                          try {
+                            cents = parseMoneyToCents(
+                              valorController.text,
+                              allowZero: true,
+                            );
+                          } on MoneyFormatException catch (e) {
+                            setDialogState(() => erro = e.message.toString());
+                            return;
+                          }
+                          setDialogState(() {
+                            erro = null;
+                            guardando = true;
+                          });
+                          try {
+                            // MULTI-PERFIL: mealheiro inicial é uma definição por perfil.
+                            await SettingsService.setPoupancaInicial(
+                              dbValueFromCents(cents),
+                            );
+                            if (!dialogContext.mounted) return;
+                            Navigator.pop(dialogContext);
+                            if (!mounted) return;
+                            await _carregarDados();
+                          } catch (e, st) {
+                            debugPrint('Erro ao guardar mealheiro inicial: $e\n$st');
+                            if (!dialogContext.mounted) return;
+                            setDialogState(() {
+                              erro = L10n.of(dialogContext).erroGuardar;
+                              guardando = false;
+                            });
+                          }
+                        },
+                  child: Text(L10n.of(dialogContext).gravar),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    valorController.dispose();
+  }
 
-    showModalBottomSheet(
+  Future<void> _mostrarFormularioEditar(
+    BuildContext context,
+    Map<String, dynamic> mov,
+  ) async {
+    final l10n = L10n.of(context);
+    if (isDerivedCarryRow(mov)) {
+      _mostrarMensagem(l10n.movimentoAutomaticoNaoEditavel);
+      return;
+    }
+    if (_formularioMovimentoAberto) return;
+    _formularioMovimentoAberto = true;
+
+    final helper = DatabaseHelper.instance;
+    final descEditarController = TextEditingController(
+      text: '${mov['descricao'] ?? ''}',
+    );
+    final valorEditarController = TextEditingController(
+      text: _valorInputFromCents(centsFromDb(mov['valor'])),
+    );
+    String tipoEditar = mov['tipo'] is String ? mov['tipo'] as String : 'Despesa';
+    String categoriaEditar =
+        mov['categoria'] is String ? mov['categoria'] as String : 'Geral';
+
+    // Categoria órfã: incluir a categoria atual no dropdown em vez de a
+    // substituir silenciosamente pela primeira.
+    final categoriasEditar = List<String>.from(_categorias);
+    if (categoriaEditar.trim().isNotEmpty &&
+        !categoriasEditar.contains(categoriaEditar)) {
+      categoriasEditar.add(categoriaEditar);
+    }
+    if (categoriasEditar.isEmpty) categoriasEditar.add('Geral');
+    if (!categoriasEditar.contains(categoriaEditar)) {
+      categoriaEditar =
+          categoriasEditar.contains('Geral') ? 'Geral' : categoriasEditar.first;
+    }
+
+    String? erroValor;
+    String? erroDescricao;
+    bool guardando = false;
+    bool apagando = false;
+
+    try {
+      await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (BuildContext context) {
+      builder: (sheetContext) {
         return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setModalState) {
-            final l10nModal = L10n.of(context);
+          builder: (sheetContext, setModalState) {
+            final ocupado = guardando || apagando;
+            final l10nModal = L10n.of(sheetContext);
+
             return Padding(
-              padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom, left: 20, right: 20, top: 20),
+              padding: EdgeInsets.only(bottom: MediaQuery.of(sheetContext).viewInsets.bottom, left: 20, right: 20, top: 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -641,12 +975,31 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                       Text(l10nModal.editarMovimento, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
                       IconButton(
                         icon: const Icon(Icons.delete, color: Colors.red),
-                        onPressed: () async {
-                          await _apagarMovimento(mov['id']);
-                          if (!context.mounted) return;
-                          Navigator.pop(context);
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.movimentoApagado)));
-                        },
+                        onPressed: ocupado
+                            ? null
+                            : () async {
+                                if (ocupado) return;
+                                if (isDerivedCarryRow(mov)) {
+                                  _mostrarMensagem(l10nModal.movimentoAutomaticoNaoEditavel);
+                                  return;
+                                }
+                                setModalState(() => apagando = true);
+                                try {
+                                  final apagado = await _confirmarEApagarMovimento(
+                                    sheetContext,
+                                    helper,
+                                    mov,
+                                  );
+                                  if (apagado && sheetContext.mounted) {
+                                    Navigator.pop(sheetContext);
+                                    _mostrarMensagem(l10nModal.movimentoApagado);
+                                  }
+                                } finally {
+                                  if (sheetContext.mounted) {
+                                    setModalState(() => apagando = false);
+                                  }
+                                }
+                              },
                       ),
                     ],
                   ),
@@ -660,7 +1013,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                             child: DropdownButton<String>(
                               value: tipoEditar, isExpanded: true,
                               items: l10nModal.tiposTraduzidos.asMap().entries.map((e) => DropdownMenuItem<String>(value: l10nModal.tiposTransacao[e.key], child: Text(e.value))).toList(),
-                              onChanged: (novoValor) { setModalState(() { tipoEditar = novoValor!; }); },
+                              onChanged: ocupado ? null : (novoValor) { setModalState(() { tipoEditar = novoValor!; }); },
                             ),
                           ),
                         ),
@@ -673,8 +1026,8 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                             child: DropdownButtonHideUnderline(
                               child: DropdownButton<String>(
                                 value: categoriaEditar, isExpanded: true,
-                                items: _categorias.map((String v) => DropdownMenuItem<String>(value: v, child: Text(l10nModal.traduzirCategoria(v)))).toList(),
-                                onChanged: (novoValor) { setModalState(() { categoriaEditar = novoValor!; }); },
+                                items: categoriasEditar.map((String v) => DropdownMenuItem<String>(value: v, child: Text(l10nModal.traduzirCategoria(v)))).toList(),
+                                onChanged: ocupado ? null : (novoValor) { setModalState(() { categoriaEditar = novoValor!; }); },
                               ),
                             ),
                           ),
@@ -683,31 +1036,96 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                     ],
                   ),
                   const SizedBox(height: 15),
-                  TextField(controller: descEditarController, decoration: InputDecoration(labelText: l10nModal.descricaoLabel, border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.edit))),
+                  TextField(
+                    controller: descEditarController,
+                    enabled: !ocupado,
+                    decoration: InputDecoration(
+                      labelText: l10nModal.descricaoLabel,
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(Icons.edit),
+                      errorText: erroDescricao,
+                    ),
+                  ),
                   const SizedBox(height: 15),
-                  TextField(controller: valorEditarController, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: InputDecoration(labelText: l10nModal.valorLabel, border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.euro))),
+                  TextField(
+                    controller: valorEditarController,
+                    enabled: !ocupado,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: InputDecoration(
+                      labelText: l10nModal.valorLabel,
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(Icons.euro),
+                      errorText: erroValor,
+                    ),
+                  ),
                   const SizedBox(height: 20),
                   SizedBox(
                     width: double.infinity, height: 50,
                     child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.primary, foregroundColor: Colors.white),
-                      onPressed: () async {
-                        if (descEditarController.text.isEmpty || valorEditarController.text.isEmpty) return;
-                        await DatabaseHelper.instance.updateTransaction({
-                          'id': mov['id'],
-                          'valor': double.tryParse(valorEditarController.text.replaceAll(',', '.')) ?? 0.0,
-                          'tipo': tipoEditar,
-                          'categoria': (tipoEditar == 'Poupança' || tipoEditar == 'Retirar Poupança') ? 'Mealheiro' : categoriaEditar,
-                          'descricao': descEditarController.text,
-                          'data_efetiva': mov['data_efetiva'],
-                        });
-                        if (tipoEditar != 'Poupança' && tipoEditar != 'Retirar Poupança') {
-                          await DatabaseHelper.instance.aprenderPalavra(descEditarController.text, categoriaEditar);
-                        }
-                        if (!context.mounted) return;
-                        Navigator.pop(context);
-                        _carregarDados();
-                      },
+                      style: ElevatedButton.styleFrom(backgroundColor: Theme.of(sheetContext).colorScheme.primary, foregroundColor: Colors.white),
+                      onPressed: ocupado
+                          ? null
+                          : () async {
+                              if (ocupado) return;
+                              if (isDerivedCarryRow(mov)) {
+                                _mostrarMensagem(l10nModal.movimentoAutomaticoNaoEditavel);
+                                return;
+                              }
+                              final descricao = descEditarController.text.trim();
+                              if (descricao.isEmpty) {
+                                setModalState(() => erroDescricao = l10nModal.descricaoObrigatoria);
+                                return;
+                              }
+                              final int valorCents;
+                              try {
+                                valorCents = parseMoneyToCents(valorEditarController.text);
+                              } on MoneyFormatException catch (e) {
+                                setModalState(() => erroValor = e.message.toString());
+                                return;
+                              }
+                              setModalState(() {
+                                erroValor = null;
+                                erroDescricao = null;
+                                guardando = true;
+                              });
+                              try {
+                                final isPoupanca = tipoEditar == 'Poupança' || tipoEditar == 'Retirar Poupança';
+                                final categoriaNova = isPoupanca ? 'Mealheiro' : categoriaEditar;
+                                final oldDesc = '${mov['descricao'] ?? ''}';
+                                final oldCat = '${mov['categoria'] ?? ''}';
+                                await helper.updateTransaction({
+                                  'id': mov['id'],
+                                  'valor': dbValueFromCents(valorCents),
+                                  'tipo': tipoEditar,
+                                  'categoria': categoriaNova,
+                                  'descricao': descricao,
+                                  'data_efetiva': mov['data_efetiva'],
+                                });
+                                final relevanteAlterado = descricao != oldDesc || categoriaNova != oldCat;
+                                if (!isPoupanca && relevanteAlterado) {
+                                  await helper.aprenderPalavra(descricao, categoriaNova);
+                                }
+                                await helper.processarSaldosAnteriores(diaCorteNotifier.value);
+                                if (!sheetContext.mounted) return;
+                                Navigator.pop(sheetContext);
+                                if (mounted) await _carregarDados();
+                              } on DerivedCarryException catch (e) {
+                                if (sheetContext.mounted) {
+                                  setModalState(() {
+                                    erroValor = e.toString();
+                                    guardando = false;
+                                  });
+                                }
+                              } catch (e, st) {
+                                debugPrint('Erro ao atualizar movimento: $e\n$st');
+                                if (sheetContext.mounted) {
+                                  setModalState(() {
+                                    erroValor = l10nModal.erroGuardar;
+                                    guardando = false;
+                                  });
+                                }
+                              }
+                            },
                       child: Text(l10nModal.guardarAlteracoes, style: const TextStyle(fontSize: 16)),
                     ),
                   ),
@@ -719,162 +1137,286 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
         );
       },
     );
+    } finally {
+      descEditarController.dispose();
+      valorEditarController.dispose();
+      _formularioMovimentoAberto = false;
+    }
   }
 
-  void _mostrarFormularioAdicionar(BuildContext context) {
+  Future<void> _mostrarFormularioAdicionar(BuildContext context) async {
+    if (_formularioMovimentoAberto) return;
+    _formularioMovimentoAberto = true;
+    final helper = DatabaseHelper.instance;
     bool isFixa = false;
     final TextEditingController diaController = TextEditingController(text: DateTime.now().day.toString());
+    int sugestaoSeq = 0;
+    bool categoriaManual = false;
+    bool formFechado = false;
 
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (BuildContext context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setModalState) {
-            final l10n = L10n.of(context);
-            return Padding(
-              padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom, left: 20, right: 20, top: 20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(l10n.novoMovimento, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 15),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: InputDecorator(
-                          decoration: InputDecoration(border: const OutlineInputBorder(), labelText: l10n.tipoLabel, contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5)),
-                          child: DropdownButtonHideUnderline(
-                            child: DropdownButton<String>(
-                              value: _tipoSelecionado, isExpanded: true,
-                              items: l10n.tiposTraduzidos.asMap().entries.map((e) => DropdownMenuItem<String>(value: l10n.tiposTransacao[e.key], child: Text(e.value))).toList(),
-                              onChanged: (novoValor) { setModalState(() { _tipoSelecionado = novoValor!; }); },
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (_tipoSelecionado != 'Poupança' && _tipoSelecionado != 'Retirar Poupança') ...[
-                        const SizedBox(width: 10),
+    if (!_categorias.contains(_categoriaSelecionada)) {
+      _categoriaSelecionada = _categoriaPadrao();
+    }
+    String? erroDescricao;
+    String? erroValor;
+    String? erroDia;
+    bool guardando = false;
+
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        builder: (sheetContext) {
+          return StatefulBuilder(
+            builder: (sheetContext, setModalState) {
+              final l10n = L10n.of(sheetContext);
+
+              return Padding(
+                padding: EdgeInsets.only(bottom: MediaQuery.of(sheetContext).viewInsets.bottom, left: 20, right: 20, top: 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(l10n.novoMovimento, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 15),
+                    Row(
+                      children: [
                         Expanded(
                           child: InputDecorator(
-                            decoration: InputDecoration(border: const OutlineInputBorder(), labelText: l10n.categoriaLabel, contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5)),
+                            decoration: InputDecoration(border: const OutlineInputBorder(), labelText: l10n.tipoLabel, contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5)),
                             child: DropdownButtonHideUnderline(
                               child: DropdownButton<String>(
-                                value: _categoriaSelecionada, isExpanded: true,
-                                items: _categorias.map((String v) => DropdownMenuItem<String>(value: v, child: Text(l10n.traduzirCategoria(v)))).toList(),
-                                onChanged: (novoValor) { setModalState(() { _categoriaSelecionada = novoValor!; }); },
+                                value: _tipoSelecionado, isExpanded: true,
+                                items: l10n.tiposTraduzidos.asMap().entries.map((e) => DropdownMenuItem<String>(value: l10n.tiposTransacao[e.key], child: Text(e.value))).toList(),
+                                onChanged: guardando ? null : (novoValor) { sugestaoSeq++; setModalState(() { _tipoSelecionado = novoValor!; }); },
                               ),
                             ),
                           ),
                         ),
-                        IconButton(
-                          icon: const Icon(Icons.add_circle, size: 30),
-                          color: Theme.of(context).colorScheme.primary,
-                          onPressed: () async {
-                            final atualizou = await Navigator.push(context, MaterialPageRoute(builder: (context) => const NovaCategoriaPage()));
-                            if (atualizou == true) { await _carregarDados(); setModalState(() {}); }
-                          },
-                        ),
-                      ]
-                    ],
-                  ),
-                  const SizedBox(height: 15),
-                  TextField(
-                    controller: _descController,
-                    decoration: InputDecoration(labelText: l10n.descricaoLabel, border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.edit)),
-                    onChanged: (texto) async {
-                      if (_tipoSelecionado != 'Poupança' && _tipoSelecionado != 'Retirar Poupança' && texto.trim().length > 2) {
-                        final catGuardada = await DatabaseHelper.instance.getCategoriaDaPalavra(texto);
+                        if (_tipoSelecionado != 'Poupança' && _tipoSelecionado != 'Retirar Poupança') ...[
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: InputDecorator(
+                              decoration: InputDecoration(border: const OutlineInputBorder(), labelText: l10n.categoriaLabel, contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5)),
+                              child: DropdownButtonHideUnderline(
+                                child: DropdownButton<String>(
+                                  value: _categorias.contains(_categoriaSelecionada) ? _categoriaSelecionada : _categoriaPadrao(),
+                                  isExpanded: true,
+                                  items: _categorias.map((String v) => DropdownMenuItem<String>(value: v, child: Text(l10n.traduzirCategoria(v)))).toList(),
+                                  onChanged: guardando ? null : (novoValor) {
+                                    sugestaoSeq++;
+                                    categoriaManual = true;
+                                    setModalState(() { _categoriaSelecionada = novoValor!; });
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.add_circle, size: 30),
+                            color: Theme.of(sheetContext).colorScheme.primary,
+                            onPressed: guardando
+                                ? null
+                                : () async {
+                                    final atualizou = await Navigator.push(sheetContext, MaterialPageRoute(builder: (_) => const NovaCategoriaPage()));
+                                    if (atualizou == true) {
+                                      await _carregarDados();
+                                      if (sheetContext.mounted) setModalState(() {});
+                                    }
+                                  },
+                          ),
+                        ]
+                      ],
+                    ),
+                    const SizedBox(height: 15),
+                    TextField(
+                      controller: _descController,
+                      enabled: !guardando,
+                      decoration: InputDecoration(
+                        labelText: l10n.descricaoLabel,
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.edit),
+                        errorText: erroDescricao,
+                      ),
+                      onChanged: (texto) async {
+                        if (_tipoSelecionado == 'Poupança' || _tipoSelecionado == 'Retirar Poupança') return;
+                        final token = ++sugestaoSeq;
+                        if (texto.trim().length <= 2) return;
+                        final catGuardada = await helper.getCategoriaDaPalavra(texto);
+                        if (!mounted || formFechado || !sheetContext.mounted) return;
+                        if (token != sugestaoSeq || categoriaManual) return;
                         if (catGuardada != null && catGuardada != _categoriaSelecionada && _categorias.contains(catGuardada)) {
                           setModalState(() { _categoriaSelecionada = catGuardada; });
                         }
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 15),
-                  TextField(
-                    controller: _valorController,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    decoration: InputDecoration(labelText: l10n.valorLabel, border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.euro)),
-                  ),
-                  CheckboxListTile(
-                    title: Text(l10n.repetirTodosMeses, style: const TextStyle(fontWeight: FontWeight.w500)),
-                    contentPadding: EdgeInsets.zero, controlAffinity: ListTileControlAffinity.leading, activeColor: Theme.of(context).colorScheme.primary,
-                    value: isFixa, onChanged: (bool? value) { setModalState(() { isFixa = value ?? false; }); },
-                  ),
-                  if (isFixa) ...[
-                    TextField(controller: diaController, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: l10n.diaPagamentoLabel, border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.calendar_today))),
-                  ],
-                  const SizedBox(height: 20),
-                  SizedBox(
-                    width: double.infinity, height: 50,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.primary, foregroundColor: Colors.white),
-                      onPressed: () async {
-                        if (_descController.text.isEmpty || _valorController.text.isEmpty) return;
-                        final descricao = _descController.text;
-                        final valor = double.tryParse(_valorController.text.replaceAll(',', '.')) ?? 0.0;
-                        final dataHoje = DateTime.now();
-
-                        await DatabaseHelper.instance.insertTransaction({
-                          'valor': valor, 'tipo': _tipoSelecionado,
-                          'categoria': (_tipoSelecionado == 'Poupança' || _tipoSelecionado == 'Retirar Poupança') ? 'Mealheiro' : _categoriaSelecionada,
-                          'descricao': descricao, 'data_efetiva': dataHoje.toIso8601String()
-                        });
-
-                        if (isFixa) {
-                          final mesAnoAtual = '${dataHoje.year}-${dataHoje.month.toString().padLeft(2, '0')}';
-                          await DatabaseHelper.instance.insertRecurringTask({
-                            'valor': valor, 'tipo': _tipoSelecionado,
-                            'categoria': (_tipoSelecionado == 'Poupança' || _tipoSelecionado == 'Retirar Poupança') ? 'Mealheiro' : _categoriaSelecionada,
-                            'descricao': descricao, 'dia_do_mes': int.tryParse(diaController.text) ?? dataHoje.day,
-                            'data_especifica': null,
-                            'ultimo_mes_processado': mesAnoAtual
-                          });
-                        }
-
-                        if (_tipoSelecionado != 'Poupança' && _tipoSelecionado != 'Retirar Poupança') {
-                          await DatabaseHelper.instance.aprenderPalavra(descricao, _categoriaSelecionada);
-                        }
-
-                        _descController.clear(); _valorController.clear(); _tipoSelecionado = 'Despesa'; _categoriaSelecionada = _categorias.first;
-                        if (!context.mounted) return;
-                        _ajustarMesAtualParaCiclo();
-                        Navigator.pop(context);
-                        _carregarDados();
                       },
-                      child: Text(l10n.gravarMovimento, style: const TextStyle(fontSize: 16)),
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
+                    const SizedBox(height: 15),
+                    TextField(
+                      controller: _valorController,
+                      enabled: !guardando,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: InputDecoration(
+                        labelText: l10n.valorLabel,
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.euro),
+                        errorText: erroValor,
+                      ),
+                    ),
+                    CheckboxListTile(
+                      title: Text(l10n.repetirTodosMeses, style: const TextStyle(fontWeight: FontWeight.w500)),
+                      contentPadding: EdgeInsets.zero, controlAffinity: ListTileControlAffinity.leading, activeColor: Theme.of(sheetContext).colorScheme.primary,
+                      value: isFixa,
+                      onChanged: guardando ? null : (bool? value) { setModalState(() { isFixa = value ?? false; }); },
+                    ),
+                    if (isFixa) ...[
+                      TextField(
+                        controller: diaController,
+                        enabled: !guardando,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: l10n.diaPagamentoLabel,
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(Icons.calendar_today),
+                          errorText: erroDia,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    SizedBox(
+                      width: double.infinity, height: 50,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(backgroundColor: Theme.of(sheetContext).colorScheme.primary, foregroundColor: Colors.white),
+                        onPressed: guardando
+                            ? null
+                            : () async {
+                                if (guardando) return;
+                                final descricao = _descController.text.trim();
+                                if (descricao.isEmpty) {
+                                  setModalState(() => erroDescricao = l10n.descricaoObrigatoria);
+                                  return;
+                                }
+                                final int valorCents;
+                                try {
+                                  valorCents = parseMoneyToCents(_valorController.text);
+                                } on MoneyFormatException catch (e) {
+                                  setModalState(() => erroValor = e.message.toString());
+                                  return;
+                                }
+                                int? diaDoMes;
+                                if (isFixa) {
+                                  final parsedDia = int.tryParse(diaController.text.trim());
+                                  if (parsedDia == null || parsedDia < 1 || parsedDia > 31) {
+                                    setModalState(() => erroDia = l10n.diaInvalido);
+                                    return;
+                                  }
+                                  diaDoMes = parsedDia;
+                                }
+                                setModalState(() {
+                                  erroDescricao = null;
+                                  erroValor = null;
+                                  erroDia = null;
+                                  guardando = true;
+                                });
+                                try {
+                                  final isPoupanca = _tipoSelecionado == 'Poupança' || _tipoSelecionado == 'Retirar Poupança';
+                                  final categoria = isPoupanca ? 'Mealheiro' : _categoriaSelecionada;
+                                  final agora = DateTime.now();
+                                  final transacao = <String, dynamic>{
+                                    'valor': dbValueFromCents(valorCents),
+                                    'tipo': _tipoSelecionado,
+                                    'categoria': categoria,
+                                    'descricao': descricao,
+                                    'data_efetiva': agora.toIso8601String(),
+                                  };
+                                  if (isFixa) {
+                                    final tarefa = <String, dynamic>{
+                                      'valor': dbValueFromCents(valorCents),
+                                      'tipo': _tipoSelecionado,
+                                      'categoria': categoria,
+                                      'descricao': descricao,
+                                      'dia_do_mes': diaDoMes!,
+                                      'data_especifica': null,
+                                      'ultimo_mes_processado': '',
+                                    };
+                                    await helper.salvarMovimentoComRecorrencia(
+                                      transacao: transacao,
+                                      tarefaRecorrente: tarefa,
+                                      marcarOcorrenciaAtual: true,
+                                      diaCorte: diaCorteNotifier.value,
+                                    );
+                                  } else {
+                                    await helper.insertTransaction(transacao);
+                                  }
+
+                                  if (!isPoupanca) {
+                                    await helper.aprenderPalavra(descricao, categoria);
+                                  }
+                                  await helper.processarSaldosAnteriores(diaCorteNotifier.value);
+
+                                  if (!mounted) return;
+                                  _descController.clear();
+                                  _valorController.clear();
+                                  _tipoSelecionado = 'Despesa';
+                                  _categoriaSelecionada = _categoriaPadrao();
+                                  _ajustarMesAtualParaCiclo();
+                                  if (sheetContext.mounted) Navigator.pop(sheetContext);
+                                  await _carregarDados();
+                                } catch (e, st) {
+                                  debugPrint('Erro ao gravar movimento: $e\n$st');
+                                  if (sheetContext.mounted) {
+                                    setModalState(() {
+                                      erroValor = l10n.erroGuardar;
+                                      guardando = false;
+                                    });
+                                  }
+                                }
+                              },
+                        child: Text(l10n.gravarMovimento, style: const TextStyle(fontSize: 16)),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      formFechado = true;
+      sugestaoSeq++;
+      diaController.dispose();
+      _formularioMovimentoAberto = false;
+      if (mounted) {
+        _descController.clear();
+        _valorController.clear();
+        _tipoSelecionado = 'Despesa';
+        _categoriaSelecionada = _categoriaPadrao();
+      }
+    }
   }
 
   void _mostrarGastosCategoria(BuildContext context, String categoria) {
     final l10n = L10n.of(context);
     final corPrimaria = Theme.of(context).colorScheme.primary;
     final gastosCategoria = _movimentos.where((m) => m['tipo'] == 'Despesa' && m['categoria'] == categoria).toList();
-    final totalGasto = gastosCategoria.fold<double>(0.0, (soma, m) => soma + (m['valor'] as num).toDouble());
+    final totalGastoCents = gastosCategoria.fold<int>(
+      0,
+      (soma, m) => soma + centsFromDb(m['valor']),
+    );
     final isPrivacidade = privacidadeNotifier.value;
 
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (context) {
+      builder: (sheetContext) {
         return DraggableScrollableSheet(
           initialChildSize: 0.6,
           minChildSize: 0.3,
           maxChildSize: 0.9,
           expand: false,
-          builder: (context, scrollController) {
+          builder: (sheetContext, scrollController) {
             return Column(
               children: [
                 Container(
@@ -889,7 +1431,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                       Text(l10n.gastosCategoria(l10n.traduzirCategoria(categoria)), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 8),
                       Text(
-                        isPrivacidade ? '${l10n.totalGasto}: ••••••' : '${l10n.totalGasto}: −${totalGasto.toStringAsFixed(2)} €',
+                        isPrivacidade ? '${l10n.totalGasto}: ••••••' : '${l10n.totalGasto}: −${_fmtCents(totalGastoCents)} €',
                         style: TextStyle(fontSize: 14, color: corPrimaria, fontWeight: FontWeight.w600),
                       ),
                     ],
@@ -905,21 +1447,25 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                     : ListView.builder(
                         controller: scrollController,
                         itemCount: gastosCategoria.length,
-                        itemBuilder: (context, index) {
+                        itemBuilder: (sheetContext, index) {
                           final mov = gastosCategoria[index];
                           return ListTile(
                             onTap: () {
-                              Navigator.pop(context);
-                              _mostrarFormularioEditar(context, mov);
+                              if (isDerivedCarryRow(mov)) {
+                                _mostrarMensagem(l10n.movimentoAutomaticoNaoEditavel);
+                                return;
+                              }
+                              Navigator.pop(sheetContext);
+                              _mostrarFormularioEditar(this.context, mov);
                             },
                             leading: CircleAvatar(
                               backgroundColor: Colors.red.withValues(alpha: 0.2),
                               child: const Icon(Icons.arrow_downward, color: Colors.red),
                             ),
-                            title: Text(mov['descricao'], style: const TextStyle(fontWeight: FontWeight.bold)),
-                            subtitle: Text(_formatarDataHora(mov['data_efetiva']), style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                            title: Text('${mov['descricao'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            subtitle: Text(_formatarDataHora('${mov['data_efetiva'] ?? ''}'), style: const TextStyle(fontSize: 11, color: Colors.grey)),
                             trailing: Text(
-                              isPrivacidade ? '••••••' : '−${(mov['valor'] as num).toStringAsFixed(2)} €',
+                              isPrivacidade ? '••••••' : '−${_fmtCents(centsFromDb(mov['valor']))} €',
                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.red),
                             ),
                           );
@@ -938,24 +1484,34 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     final l10n = L10n.of(context);
     final corPrimaria = Theme.of(context).colorScheme.primary;
 
-    Set<String> categoriasComDados = {..._dadosGrafico.keys, ..._limitesCategorias.keys.where((k) => _limitesCategorias[k]! > 0)};
-    List<String> listaOrcamentos = categoriasComDados.toList()..sort();
+    final categoriasComDados = <String>{
+      ..._dadosGraficoCents.keys,
+      ..._limitesCategoriasCents.keys.where((k) => (_limitesCategoriasCents[k] ?? 0) > 0),
+      ..._pendentesFixasPorCategoriaCents.keys,
+    };
+    final listaOrcamentos = categoriasComDados.toList()..sort();
 
-    double despesasPrevistas = 0.0;
-    for (String cat in categoriasComDados) {
-      double gastoReal = _dadosGrafico[cat] ?? 0.0;
-      double limiteDefinido = _limitesCategorias[cat] ?? 0.0;
-      despesasPrevistas += (limiteDefinido > gastoReal) ? limiteDefinido : gastoReal;
-    }
+    final saldoPrevistoCents = calcularSaldoPrevistoCents(
+      receitasCents: _receitasCents,
+      poupancaMesCents: _poupancaMesCents,
+      gastoPorCategoriaCents: _dadosGraficoCents,
+      limitePorCategoriaCents: _limitesCategoriasCents,
+      pendingExpensePorCategoriaCents: _pendentesFixasPorCategoriaCents,
+      outrasPendentesImpactoCents: _outrasPendentesImpactoCents,
+    );
 
-    double receitas = _resumo['receitas'] ?? 0.0;
-    double poupancaMes = _resumo['poupanca_mes'] ?? 0.0;
-    double saldoPrevisto = receitas - despesasPrevistas - poupancaMes + _impactoFixasPendentes;
+    final dadosPie = <String, double>{
+      for (final entry in _dadosGraficoCents.entries)
+        if (entry.value > 0) entry.key: dbValueFromCents(entry.value),
+    };
 
     return ValueListenableBuilder<bool>(
       valueListenable: privacidadeNotifier,
       builder: (context, isPrivacidade, _) {
-        String valorOcultavel(double? v) => isPrivacidade ? '••••••' : '${v?.toStringAsFixed(2)} €';
+        String valorOcultavelCents(int cents) => isPrivacidade ? '••••••' : '${_fmtCents(cents)} €';
+        final poupadoTexto = _poupancaMesCents >= 0
+            ? '- ${_fmtCents(_poupancaMesCents)} €'
+            : '+ ${_fmtCents(-_poupancaMesCents)} €';
 
         return Padding(
           padding: const EdgeInsets.all(16.0),
@@ -971,20 +1527,20 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                     child: Column(
                       children: [
                         Text(l10n.saldoAtual, style: const TextStyle(color: Colors.white70, fontSize: 16)),
-                        Text(valorOcultavel(_resumo['saldo']), style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.bold)),
+                        Text(valorOcultavelCents(_saldoCents), style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.bold)),
                         const SizedBox(height: 8),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                           decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.2), borderRadius: BorderRadius.circular(20)),
-                          child: Text(isPrivacidade ? '${l10n.previstoFinal}: ••••••' : '${l10n.previstoFinal}: ${saldoPrevisto.toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
+                          child: Text(isPrivacidade ? '${l10n.previstoFinal}: ••••••' : '${l10n.previstoFinal}: ${_fmtCents(saldoPrevistoCents)} €', style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
                         ),
-                        if (_impactoFixasPendentes != 0 && !isPrivacidade)
+                        if (_impactoFixasPendentesCents != 0 && !isPrivacidade)
                           Padding(
                             padding: const EdgeInsets.only(top: 4),
                             child: Text(
-                              _impactoFixasPendentes > 0
-                                  ? '+${_impactoFixasPendentes.toStringAsFixed(2)} € ${l10n.contasFixasPendentes}'
-                                  : '${_impactoFixasPendentes.toStringAsFixed(2)} € ${l10n.contasFixasPendentes}',
+                              _impactoFixasPendentesCents > 0
+                                  ? '+${_fmtCents(_impactoFixasPendentesCents)} € ${l10n.contasFixasPendentes}'
+                                  : '${_fmtCents(_impactoFixasPendentesCents)} € ${l10n.contasFixasPendentes}',
                               style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 11, fontStyle: FontStyle.italic),
                             ),
                           ),
@@ -992,9 +1548,9 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Column(children: [Text(l10n.receitasLabel, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '+ ••••••' : '+ ${_resumo['receitas']?.toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
-                            Column(children: [Text(l10n.despesasLabel, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '- ••••••' : '- ${_resumo['despesas']?.toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
-                            Column(children: [Text(l10n.poupado, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '- ••••••' : '- ${_resumo['poupanca_mes']?.toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
+                            Column(children: [Text(l10n.receitasLabel, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '+ ••••••' : '+ ${_fmtCents(_receitasCents)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
+                            Column(children: [Text(l10n.despesasLabel, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '- ••••••' : '- ${_fmtCents(_despesasCents)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
+                            Column(children: [Text(l10n.poupado, style: const TextStyle(color: Colors.white70)), Text(isPrivacidade ? '- ••••••' : poupadoTexto, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))]),
                           ],
                         )
                       ],
@@ -1008,15 +1564,15 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                     leading: Icon(Icons.savings, color: corPrimaria, size: 40),
                     title: Text(l10n.meuMealheiro, style: const TextStyle(fontWeight: FontWeight.bold)),
                     subtitle: Text(l10n.poupadoDesdeInicio),
-                    trailing: Text(valorOcultavel(_resumo['poupanca_total']), style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20, color: corPrimaria)),
+                    trailing: Text(valorOcultavelCents(_mealheiroTotalCents), style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20, color: corPrimaria)),
                   ),
                 ),
                 const SizedBox(height: 30),
                 Text(l10n.despesasPorCategoria, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold), textAlign: TextAlign.center),
                 const SizedBox(height: 20),
-                if (_dadosGrafico.isNotEmpty)
+                if (dadosPie.isNotEmpty)
                   PieChart(
-                    dataMap: _dadosGrafico, animationDuration: const Duration(milliseconds: 800), chartLegendSpacing: 32,
+                    dataMap: dadosPie, animationDuration: const Duration(milliseconds: 800), chartLegendSpacing: 32,
                     chartRadius: MediaQuery.of(context).size.width / 2.5, initialAngleInDegree: 0, chartType: ChartType.ring, ringStrokeWidth: 32,
                     legendOptions: const LegendOptions(showLegendsInRow: false, legendPosition: LegendPosition.right, showLegends: true, legendShape: BoxShape.circle, legendTextStyle: TextStyle(fontWeight: FontWeight.bold)),
                     chartValuesOptions: const ChartValuesOptions(showChartValueBackground: true, showChartValues: true, showChartValuesInPercentage: true, showChartValuesOutside: false, decimalPlaces: 1),
@@ -1028,21 +1584,25 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                   ? Center(child: Text(l10n.semOrcamentos))
                   : Column(
                       children: listaOrcamentos.map((cat) {
-                        double gasto = _dadosGrafico[cat] ?? 0.0;
-                        double limite = _limitesCategorias[cat] ?? 0.0;
+                        final gasto = _dadosGraficoCents[cat] ?? 0;
+                        final limite = _limitesCategoriasCents[cat] ?? 0;
                         double percentagem = 0.0;
                         if (limite > 0) percentagem = gasto / limite;
                         Color corBarra = Colors.green;
-                        if (percentagem >= 1.0) { corBarra = Colors.red; } else if (percentagem >= 0.8) { corBarra = Colors.orange; }
+                        if (limite > 0 && gasto >= limite) {
+                          corBarra = Colors.red;
+                        } else if (limite > 0 && gasto * 5 >= limite * 4) {
+                          corBarra = Colors.orange;
+                        }
                         String? disponibilidadeTexto;
                         Color? disponibilidadeCor;
                         if (limite > 0) {
-                          double diferenca = limite - gasto;
+                          final diferenca = limite - gasto;
                           if (diferenca > 0) {
-                            disponibilidadeTexto = '(${diferenca.toStringAsFixed(2)}€ ${l10n.disponivel})';
+                            disponibilidadeTexto = '(${_fmtCents(diferenca)}€ ${l10n.disponivel})';
                             disponibilidadeCor = Colors.green;
                           } else if (diferenca < 0) {
-                            disponibilidadeTexto = '(${(-diferenca).toStringAsFixed(2)}€ ${l10n.excedido})';
+                            disponibilidadeTexto = '(${_fmtCents(-diferenca)}€ ${l10n.excedido})';
                             disponibilidadeCor = Colors.red;
                           }
                         }
@@ -1065,8 +1625,8 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                                       ],
                                     ),
                                     Text(
-                                      limite > 0 ? (isPrivacidade ? '•••••• / ••••••' : '${gasto.toStringAsFixed(2)}€ / ${limite.toStringAsFixed(2)}€') : (isPrivacidade ? '••••••' : '${gasto.toStringAsFixed(2)}€'),
-                                      style: TextStyle(color: limite > 0 && percentagem >= 1.0 ? Colors.red : null, fontWeight: FontWeight.bold),
+                                      limite > 0 ? (isPrivacidade ? '•••••• / ••••••' : '${_fmtCents(gasto)}€ / ${_fmtCents(limite)}€') : (isPrivacidade ? '••••••' : '${_fmtCents(gasto)}€'),
+                                      style: TextStyle(color: limite > 0 && gasto >= limite ? Colors.red : null, fontWeight: FontWeight.bold),
                                     ),
                                   ],
                                 ),
@@ -1100,12 +1660,9 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
   }
 
   String _formatarDataHora(String isoDate) {
-    try {
-      final dt = DateTime.parse(isoDate);
-      return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
-    } catch (_) {
-      return isoDate;
-    }
+    final dt = cycle.tryParseDbDate(isoDate);
+    if (dt == null) return isoDate;
+    return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
   Widget _construirListaMovimentos(String tipoFiltro) {
@@ -1160,17 +1717,23 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                       return Card(
                         margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                         child: ListTile(
-                          onTap: () => _mostrarFormularioEditar(context, mov),
+                          onTap: () {
+                            if (isDerivedCarryRow(mov)) {
+                              _mostrarMensagem(l10n.movimentoAutomaticoNaoEditavel);
+                              return;
+                            }
+                            _mostrarFormularioEditar(context, mov);
+                          },
                           leading: CircleAvatar(backgroundColor: iconeCor.withValues(alpha: 0.2), child: Icon(iconeFundo, color: iconeCor)),
-                          title: Text(mov['descricao'], style: const TextStyle(fontWeight: FontWeight.bold)),
+                          title: Text('${mov['descricao'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
                           subtitle: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text((isPoupancaDepositada || isPoupancaRetirada) ? l10n.transferencia : l10n.traduzirCategoria(mov['categoria'])),
-                              Text(_formatarDataHora(mov['data_efetiva']), style: TextStyle(fontSize: 11, color: Colors.grey)),
+                              Text((isPoupancaDepositada || isPoupancaRetirada) ? l10n.transferencia : l10n.traduzirCategoria('${mov['categoria'] ?? ''}')),
+                              Text(_formatarDataHora('${mov['data_efetiva'] ?? ''}'), style: TextStyle(fontSize: 11, color: Colors.grey)),
                             ],
                           ),
-                          trailing: Text('$sinal${mov['valor'].toStringAsFixed(2)} €', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: iconeCor)),
+                          trailing: Text('$sinal${_fmtCents(centsFromDb(mov['valor']))} €', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: iconeCor)),
                         ),
                       );
                     },
@@ -1276,7 +1839,8 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
               onTap: () async {
                 Navigator.pop(context);
                 await Navigator.push(context, MaterialPageRoute(builder: (context) => DespesasFixasPage(categorias: _categorias)));
-                _iniciarApp();
+                if (!mounted) return;
+                await _iniciarApp();
               },
             ),
             ListTile(
@@ -1285,7 +1849,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
               onTap: () async {
                 Navigator.pop(context);
                 final atualizou = await Navigator.push(context, MaterialPageRoute(builder: (context) => const NovaCategoriaPage()));
-                if (atualizou == true) { _carregarDados(); }
+                if (atualizou == true && mounted) { await _carregarDados(); }
               },
             ),
             ListTile(
@@ -1359,20 +1923,46 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
           ],
         ),
       ),
-      body: PageView(
-        controller: _pageController,
-        onPageChanged: (index) {
-          setState(() { _indiceAtual = index; _pesquisaController.clear(); _termoPesquisa = ''; });
-        },
+      body: Stack(
         children: [
-          _construirDashboard(),
-          _construirListaMovimentos('Despesa'),
-          _construirListaMovimentos('Receita'),
-          _construirListaMovimentos('Poupança'),
+          PageView(
+            controller: _pageController,
+            onPageChanged: (index) {
+              setState(() { _indiceAtual = index; _pesquisaController.clear(); _termoPesquisa = ''; });
+            },
+            children: [
+              _construirDashboard(),
+              _construirListaMovimentos('Despesa'),
+              _construirListaMovimentos('Receita'),
+              _construirListaMovimentos('Poupança'),
+            ],
+          ),
+          if (_importando) ...[
+            const Positioned.fill(
+              child: ModalBarrier(dismissible: false, color: Colors.black26),
+            ),
+            Positioned.fill(
+              child: Center(
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(),
+                        const SizedBox(height: 12),
+                        Text(l10n.aImportar),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
       floatingActionButton: FloatingActionButton(
-        onPressed: () => _mostrarFormularioAdicionar(context),
+        onPressed: _importando ? null : () => _mostrarFormularioAdicionar(context),
         child: const Icon(Icons.add),
       ),
       bottomNavigationBar: BottomNavigationBar(

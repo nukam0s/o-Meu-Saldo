@@ -115,6 +115,7 @@ class L10n {
     'eliminarPerfil': {'pt': 'Eliminar Perfil', 'en': 'Delete Profile'},
     'confirmarEliminarPerfil': {'pt': 'Eliminar o perfil "{nome}" e TODOS os seus dados?\nEsta ação é irreversível. Exporta um backup antes se necessário.', 'en': 'Delete profile "{nome}" and ALL its data?\nThis action is irreversible. Export a backup first if needed.'},
     'perfilDuplicado': {'pt': 'Já existe um perfil com esse nome.', 'en': 'A profile with this name already exists.'},
+    'erroSelecionarPerfil': {'pt': 'Erro ao selecionar o perfil.', 'en': 'Error selecting profile.'},
     'perfilCriado': {'pt': 'Perfil criado!', 'en': 'Profile created!'},
     'perfilEliminado': {'pt': 'Perfil eliminado.', 'en': 'Profile deleted.'},
     'ultimoPerfil': {'pt': 'Não podes eliminar o único perfil.', 'en': 'You cannot delete the only profile.'},
@@ -146,6 +147,21 @@ class L10n {
     'pinInvalido': {'pt': 'O PIN deve ter exatamente 4 dígitos.', 'en': 'PIN must have exactly 4 digits.'},
     'perfilAtivoLabel': {'pt': 'Ativo', 'en': 'Active'},
     'ok': {'pt': 'OK', 'en': 'OK'},
+    // ===== VALIDAÇÃO / CONFIRMAÇÕES =====
+    'movimentoAutomaticoNaoEditavel': {'pt': 'Este movimento é gerado automaticamente (Saldo anterior) e não pode ser editado nem apagado.', 'en': 'This transaction is generated automatically (Previous Balance) and cannot be edited or deleted.'},
+    'confirmarApagarMovimento': {'pt': 'Tem a certeza que quer apagar este movimento?', 'en': 'Are you sure you want to delete this transaction?'},
+    'diaInvalido': {'pt': 'Dia inválido: introduza um número entre 1 e 31.', 'en': 'Invalid day: enter a number between 1 and 31.'},
+    'descricaoObrigatoria': {'pt': 'Introduza uma descrição.', 'en': 'Enter a description.'},
+    'categoriaVazia': {'pt': 'Introduza o nome da categoria.', 'en': 'Enter the category name.'},
+    'categoriaDuplicada': {'pt': 'Já existe uma categoria com esse nome.', 'en': 'A category with that name already exists.'},
+    'categoriaProtegidaNaoApaga': {'pt': 'Esta categoria é protegida e não pode ser apagada.', 'en': 'This category is protected and cannot be deleted.'},
+    'confirmarApagarCategoria': {'pt': 'Apagar a categoria "{categoria}"?', 'en': 'Delete the category "{categoria}"?'},
+    'confirmarApagarContaFixa': {'pt': 'Apagar esta conta fixa?', 'en': 'Delete this recurring item?'},
+    'erroCarregarDados': {'pt': 'Erro ao carregar os dados.', 'en': 'Error loading data.'},
+    'erroGuardar': {'pt': 'Erro ao guardar. Tente novamente.', 'en': 'Error saving. Please try again.'},
+    'aImportar': {'pt': 'A importar backup…', 'en': 'Importing backup…'},
+    'backupTransacoesIgnoradas': {'pt': 'Movimentos inválidos ignorados na exportação: {n}.', 'en': 'Invalid transactions skipped on export: {n}.'},
+    'backupRestauradoAvisoDefinicoes': {'pt': 'Dados restaurados, mas não foi possível aplicar as definições.', 'en': 'Data restored, but settings could not be applied.'},
   };
 
   String _t(String key) => _translations[key]?[lang] ?? _translations[key]?['pt'] ?? key;
@@ -249,6 +265,7 @@ class L10n {
   String get eliminarPerfil => _t('eliminarPerfil');
   String confirmarEliminarPerfil(String nome) => _t('confirmarEliminarPerfil').replaceAll('{nome}', nome);
   String get perfilDuplicado => _t('perfilDuplicado');
+  String get erroSelecionarPerfil => _t('erroSelecionarPerfil');
   String get perfilCriado => _t('perfilCriado');
   String get perfilEliminado => _t('perfilEliminado');
   String get ultimoPerfil => _t('ultimoPerfil');
@@ -280,6 +297,20 @@ class L10n {
   String get pinInvalido => _t('pinInvalido');
   String get perfilAtivoLabel => _t('perfilAtivoLabel');
   String get ok => _t('ok');
+  String get movimentoAutomaticoNaoEditavel => _t('movimentoAutomaticoNaoEditavel');
+  String get confirmarApagarMovimento => _t('confirmarApagarMovimento');
+  String get diaInvalido => _t('diaInvalido');
+  String get descricaoObrigatoria => _t('descricaoObrigatoria');
+  String get categoriaVazia => _t('categoriaVazia');
+  String get categoriaDuplicada => _t('categoriaDuplicada');
+  String get categoriaProtegidaNaoApaga => _t('categoriaProtegidaNaoApaga');
+  String confirmarApagarCategoria(String categoria) => _t('confirmarApagarCategoria').replaceAll('{categoria}', categoria);
+  String get confirmarApagarContaFixa => _t('confirmarApagarContaFixa');
+  String get erroCarregarDados => _t('erroCarregarDados');
+  String get erroGuardar => _t('erroGuardar');
+  String get aImportar => _t('aImportar');
+  String backupTransacoesIgnoradas(int n) => _t('backupTransacoesIgnoradas').replaceAll('{n}', n.toString());
+  String get backupRestauradoAvisoDefinicoes => _t('backupRestauradoAvisoDefinicoes');
 
   String traduzirTipo(String tipoBD) {
     switch (tipoBD) {
