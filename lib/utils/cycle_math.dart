@@ -71,6 +71,50 @@ DateTime nextCycleStart(DateTime start, int diaCorte) {
   return (start: s, endExclusive: nextCycleStart(s, diaCorte));
 }
 
+/// True when [date] (date-only) falls inside the cycle whose start is
+/// [viewedCycleStart] for [diaCorte], i.e. inside the half-open range
+/// `[viewedCycleStart, nextCycleStart(viewedCycleStart, diaCorte))`.
+bool isDateInCycle(DateTime date, DateTime viewedCycleStart, int diaCorte) {
+  final start = dateOnly(viewedCycleStart);
+  final endExclusive = nextCycleStart(start, diaCorte);
+  final target = dateOnly(date);
+  return !target.isBefore(start) && target.isBefore(endExclusive);
+}
+
+/// Date used by default when the user opens the "add transaction" form while
+/// viewing the cycle that starts at [viewedCycleStart].
+///
+/// - When the viewed cycle is the current cycle (the one containing [now]),
+///   returns [now]'s calendar day (today).
+/// - Otherwise (past or future cycle) returns the same day-of-month as today,
+///   clamped into the viewed cycle, so it can never leak into an adjacent
+///   cycle. If that day falls before the cycle start (cutoff later in the
+///   month) the cycle start is used.
+///
+/// The returned value is always a local date-only DateTime inside
+/// `[viewedCycleStart, nextCycleStart(viewedCycleStart, diaCorte))`.
+DateTime defaultTransactionDateForCycle(
+  DateTime viewedCycleStart,
+  int diaCorte,
+  DateTime now,
+) {
+  final today = dateOnly(now);
+  final start = dateOnly(viewedCycleStart);
+  final endExclusive = nextCycleStart(start, diaCorte);
+  final currentStart = cycleStart(today, diaCorte);
+
+  if (dateKey(start) == dateKey(currentStart)) {
+    return today;
+  }
+
+  final candidate = clampedDate(start.year, start.month, today.day);
+  if (candidate.isBefore(start)) return start;
+  if (!candidate.isBefore(endExclusive)) {
+    return previousCalendarDay(endExclusive);
+  }
+  return candidate;
+}
+
 /// Date on which a monthly task with day [diaDoMes] occurs inside the cycle
 /// starting at [cycleStartDate], or null when the task has NO occurrence in
 /// that cycle.

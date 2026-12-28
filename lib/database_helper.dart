@@ -1497,11 +1497,17 @@ class DatabaseHelper {
   /// de forma atómica (uma única transação SQLite).
   ///
   /// Quando [marcarOcorrenciaAtual] é true e [tarefaRecorrente] é fornecida,
-  /// a ocorrência do ciclo corrente da tarefa (calculada com
+  /// a ocorrência do ciclo de referência da tarefa (calculada com
   /// [ocorrenciaAtualDaTarefa]) é marcada como processada e
   /// `ultimo_mes_processado` é atualizado, evitando que o motor de despesas
   /// fixas duplique o movimento que o utilizador acabou de lançar.
   /// Para tarefas mensais é necessário passar o [diaCorte] do perfil.
+  ///
+  /// [cicloReferencia] permite marcar a ocorrência de outro ciclo (ex.: o
+  /// utilizador adicionou a despesa fixa enquanto navegava num ciclo
+  /// passado/futuro). O ciclo é derivado de [ciclo.cycleStart] aplicado a essa
+  /// data. Quando omitido usa-se [agora] (ciclo corrente), preservando o
+  /// comportamento anterior.
   ///
   /// Devolve o id da transação inserida.
   Future<int> salvarMovimentoComRecorrencia({
@@ -1510,6 +1516,7 @@ class DatabaseHelper {
     bool marcarOcorrenciaAtual = false,
     int diaCorte = 1,
     DateTime? agora,
+    DateTime? cicloReferencia,
   }) {
     return _serialize(() async {
       final db = await database;
@@ -1535,7 +1542,7 @@ class DatabaseHelper {
             dataEspecifica: dataEsp,
             diaDoMes: diaDoMes,
             diaCorte: diaCorte,
-            agora: now,
+            agora: cicloReferencia ?? now,
           );
           if (occurrenceKey != null) {
             taskValues['ultimo_mes_processado'] = occurrenceKey;

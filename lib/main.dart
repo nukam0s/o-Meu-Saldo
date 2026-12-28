@@ -224,10 +224,11 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     _mesAtual = DateTime(inicio.year, inicio.month, 1);
   }
 
-  String _getMesAnoFormatado() {
+  /// Rótulo legível do ciclo que começa em [inicioCiclo].
+  String _formatarCiclo(DateTime inicioCiclo) {
     final l10n = L10n.of(context);
     final diaCorte = diaCorteNotifier.value;
-    final inicio = _inicioCicloDoMes(_mesAtual, diaCorte);
+    final inicio = cycle.dateOnly(inicioCiclo);
     final range = cycle.cycleRange(inicio, diaCorte);
     // Aritmética de calendário (não Duration) para não errar o dia em
     // transições DST (ex.: Europe/Lisbon 2026-03-29).
@@ -241,6 +242,18 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     } else {
       return '${inicio.day} $mesInicio - ${fim.day} $mesFim';
     }
+  }
+
+  String _getMesAnoFormatado() {
+    final diaCorte = diaCorteNotifier.value;
+    final inicio = _inicioCicloDoMes(_mesAtual, diaCorte);
+    return _formatarCiclo(inicio);
+  }
+
+  /// Formata uma data como `dd/MM/yyyy` (sem hora).
+  String _formatarDataCurta(DateTime d) {
+    final data = cycle.dateOnly(d);
+    return '${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}/${data.year}';
   }
 
   /// Evita execuções concorrentes de `_iniciarApp`. Se for pedido enquanto
@@ -935,6 +948,13 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     String categoriaEditar =
         mov['categoria'] is String ? mov['categoria'] as String : 'Geral';
 
+    // Data original do movimento (preservada se o utilizador não a alterar).
+    final String dataOriginalRaw = '${mov['data_efetiva'] ?? ''}';
+    final DateTime dataOriginal = cycle.dateOnly(
+      cycle.tryParseDbDate(dataOriginalRaw) ?? DateTime.now(),
+    );
+    DateTime dataEditar = dataOriginal;
+
     // Categoria órfã: incluir a categoria atual no dropdown em vez de a
     // substituir silenciosamente pela primeira.
     final categoriasEditar = List<String>.from(_categorias);
@@ -1058,6 +1078,41 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                       errorText: erroValor,
                     ),
                   ),
+                  const SizedBox(height: 15),
+                  InkWell(
+                    onTap: ocupado
+                        ? null
+                        : () async {
+                            final firstDate = DateTime(2000);
+                            final lastDate = DateTime(2100);
+                            final initialDate = dataEditar.isBefore(firstDate)
+                                ? firstDate
+                                : (dataEditar.isAfter(lastDate)
+                                    ? lastDate
+                                    : dataEditar);
+                            final escolhida = await showDatePicker(
+                              context: sheetContext,
+                              initialDate: initialDate,
+                              firstDate: firstDate,
+                              lastDate: lastDate,
+                            );
+                            if (escolhida == null || !sheetContext.mounted) return;
+                            final normalizada =
+                                cycle.tryParseDateKey(cycle.dateKey(escolhida));
+                            if (normalizada == null) return;
+                            setModalState(() => dataEditar = normalizada);
+                          },
+                    child: InputDecorator(
+                      decoration: InputDecoration(
+                        labelText: l10nModal.dataLabel,
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.calendar_month),
+                        helperText: '${l10nModal.cicloLabel}: '
+                            '${_formatarCiclo(cycle.cycleStart(dataEditar, diaCorteNotifier.value))}',
+                      ),
+                      child: Text(_formatarDataCurta(dataEditar)),
+                    ),
+                  ),
                   const SizedBox(height: 20),
                   SizedBox(
                     width: double.infinity, height: 50,
@@ -1093,13 +1148,27 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                                 final categoriaNova = isPoupanca ? 'Mealheiro' : categoriaEditar;
                                 final oldDesc = '${mov['descricao'] ?? ''}';
                                 final oldCat = '${mov['categoria'] ?? ''}';
+                                final dataAlterada =
+                                    cycle.dateKey(dataEditar) !=
+                                        cycle.dateKey(dataOriginal);
+                                final dataEfetivaEditar =
+                                    !dataAlterada && dataOriginalRaw.trim().isNotEmpty
+                                        ? dataOriginalRaw
+                                        : cycle.isoDbDateTime(
+                                            DateTime(
+                                              dataEditar.year,
+                                              dataEditar.month,
+                                              dataEditar.day,
+                                              12,
+                                            ),
+                                          );
                                 await helper.updateTransaction({
                                   'id': mov['id'],
                                   'valor': dbValueFromCents(valorCents),
                                   'tipo': tipoEditar,
                                   'categoria': categoriaNova,
                                   'descricao': descricao,
-                                  'data_efetiva': mov['data_efetiva'],
+                                  'data_efetiva': dataEfetivaEditar,
                                 });
                                 final relevanteAlterado = descricao != oldDesc || categoriaNova != oldCat;
                                 if (!isPoupanca && relevanteAlterado) {
@@ -1148,8 +1217,20 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     if (_formularioMovimentoAberto) return;
     _formularioMovimentoAberto = true;
     final helper = DatabaseHelper.instance;
+    final diaCorte = diaCorteNotifier.value;
+    // Ciclo atualmente visualizado (setas ‹ ›) e respetivo intervalo.
+    final inicioCicloVisualizado = _inicioCicloDoMes(_mesAtual, diaCorte);
+    final rangeVisualizado = cycle.cycleRange(inicioCicloVisualizado, diaCorte);
+    final ultimoDiaVisualizado =
+        cycle.previousCalendarDay(rangeVisualizado.endExclusive);
+    // Data por omissão dentro do ciclo visualizado (hoje no ciclo atual).
+    DateTime dataSelecionada = cycle.defaultTransactionDateForCycle(
+      inicioCicloVisualizado,
+      diaCorte,
+      DateTime.now(),
+    );
     bool isFixa = false;
-    final TextEditingController diaController = TextEditingController(text: DateTime.now().day.toString());
+    final TextEditingController diaController = TextEditingController(text: dataSelecionada.day.toString());
     int sugestaoSeq = 0;
     bool categoriaManual = false;
     bool formFechado = false;
@@ -1262,6 +1343,45 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                         errorText: erroValor,
                       ),
                     ),
+                    const SizedBox(height: 15),
+                    InkWell(
+                      onTap: guardando
+                          ? null
+                          : () async {
+                              final escolhida = await showDatePicker(
+                                context: sheetContext,
+                                initialDate: dataSelecionada,
+                                firstDate: rangeVisualizado.start,
+                                lastDate: ultimoDiaVisualizado,
+                              );
+                              if (escolhida == null || !sheetContext.mounted) return;
+                              final normalizada =
+                                  cycle.tryParseDateKey(cycle.dateKey(escolhida));
+                              if (normalizada == null) return;
+                              if (!cycle.isDateInCycle(
+                                normalizada,
+                                inicioCicloVisualizado,
+                                diaCorte,
+                              )) {
+                                return;
+                              }
+                              setModalState(() {
+                                dataSelecionada = normalizada;
+                                diaController.text = normalizada.day.toString();
+                                erroDia = null;
+                              });
+                            },
+                      child: InputDecorator(
+                        decoration: InputDecoration(
+                          labelText: l10n.dataLabel,
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(Icons.calendar_month),
+                          helperText: '${l10n.cicloLabel}: '
+                              '${_formatarCiclo(inicioCicloVisualizado)}',
+                        ),
+                        child: Text(_formatarDataCurta(dataSelecionada)),
+                      ),
+                    ),
                     CheckboxListTile(
                       title: Text(l10n.repetirTodosMeses, style: const TextStyle(fontWeight: FontWeight.w500)),
                       contentPadding: EdgeInsets.zero, controlAffinity: ListTileControlAffinity.leading, activeColor: Theme.of(sheetContext).colorScheme.primary,
@@ -1320,13 +1440,22 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                                 try {
                                   final isPoupanca = _tipoSelecionado == 'Poupança' || _tipoSelecionado == 'Retirar Poupança';
                                   final categoria = isPoupanca ? 'Mealheiro' : _categoriaSelecionada;
-                                  final agora = DateTime.now();
+                                  // Usa a data escolhida (dentro do ciclo
+                                  // visualizado) em vez de "hoje".
+                                  final dataEfetiva = cycle.isoDbDateTime(
+                                    DateTime(
+                                      dataSelecionada.year,
+                                      dataSelecionada.month,
+                                      dataSelecionada.day,
+                                      12,
+                                    ),
+                                  );
                                   final transacao = <String, dynamic>{
                                     'valor': dbValueFromCents(valorCents),
                                     'tipo': _tipoSelecionado,
                                     'categoria': categoria,
                                     'descricao': descricao,
-                                    'data_efetiva': agora.toIso8601String(),
+                                    'data_efetiva': dataEfetiva,
                                   };
                                   if (isFixa) {
                                     final tarefa = <String, dynamic>{
@@ -1338,11 +1467,29 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                                       'data_especifica': null,
                                       'ultimo_mes_processado': '',
                                     };
+                                    // Se a data escolhida pertence ao ciclo
+                                    // corrente mantém o comportamento atual;
+                                    // num ciclo passado/futuro marca a
+                                    // ocorrência desse ciclo (não a do ciclo
+                                    // corrente) para não suprimir a despesa
+                                    // fixa atual nem duplicar no futuro.
+                                    final cicloSelecionadoStart =
+                                        cycle.cycleStart(dataSelecionada, diaCorte);
+                                    final cicloAtualStart = cycle.cycleStart(
+                                      DateTime.now(),
+                                      diaCorte,
+                                    );
+                                    final noCicloAtual = cycle.dateKey(
+                                          cicloSelecionadoStart,
+                                        ) ==
+                                        cycle.dateKey(cicloAtualStart);
                                     await helper.salvarMovimentoComRecorrencia(
                                       transacao: transacao,
                                       tarefaRecorrente: tarefa,
                                       marcarOcorrenciaAtual: true,
-                                      diaCorte: diaCorteNotifier.value,
+                                      diaCorte: diaCorte,
+                                      cicloReferencia:
+                                          noCicloAtual ? null : dataSelecionada,
                                     );
                                   } else {
                                     await helper.insertTransaction(transacao);
@@ -1358,7 +1505,8 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                                   _valorController.clear();
                                   _tipoSelecionado = 'Despesa';
                                   _categoriaSelecionada = _categoriaPadrao();
-                                  _ajustarMesAtualParaCiclo();
+                                  // Mantém o ciclo visualizado: não saltar
+                                  // para o ciclo corrente após gravar.
                                   if (sheetContext.mounted) Navigator.pop(sheetContext);
                                   await _carregarDados();
                                 } catch (e, st) {

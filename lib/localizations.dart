@@ -78,6 +78,8 @@ class L10n {
     'dataEspecifica': {'pt': 'Data Específica', 'en': 'Specific Date'},
     'selecionarData': {'pt': 'Selecionar Data', 'en': 'Select Date'},
     'nenhumaDataSelecionada': {'pt': 'Nenhuma data selecionada', 'en': 'No date selected'},
+    'dataLabel': {'pt': 'Data', 'en': 'Date'},
+    'cicloLabel': {'pt': 'Ciclo', 'en': 'Cycle'},
     'pesquisarEm': {'pt': 'Pesquisar em', 'en': 'Search in'},
     'transferencia': {'pt': 'Transferência', 'en': 'Transfer'},
     'semRegistos': {'pt': 'Ainda não há registos de', 'en': 'No records of'},
@@ -229,6 +231,8 @@ class L10n {
   String get dataEspecifica => _t('dataEspecifica');
   String get selecionarData => _t('selecionarData');
   String get nenhumaDataSelecionada => _t('nenhumaDataSelecionada');
+  String get dataLabel => _t('dataLabel');
+  String get cicloLabel => _t('cicloLabel');
   String get pesquisarEm => _t('pesquisarEm');
   String get transferencia => _t('transferencia');
   String get nenhumaResultado => _t('nenhumResultado');
