@@ -105,6 +105,22 @@ class _DespesasFixasPageState extends State<DespesasFixasPage> {
     }
   }
 
+  /// Linha de ajuda contextual mostrada sob o seletor de tipo quando a conta
+  /// fixa é uma transferência de/para o Mealheiro.
+  Widget _construirAjudaTipo(BuildContext context, String texto) {
+    final cor = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.info_outline, size: 16, color: cor),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(texto, style: TextStyle(fontSize: 12, color: cor)),
+        ),
+      ],
+    );
+  }
+
   String _formatarDataEspecifica(String dataIso) {
     final parsed = cycle.tryParseDbDate(dataIso);
     if (parsed == null) return dataIso;
@@ -312,10 +328,10 @@ class _DespesasFixasPageState extends State<DespesasFixasPage> {
                                   vertical: 5,
                                 ),
                               ),
-                              items: l10n.tiposTraduzidos.asMap().entries.map(
+                              items: l10n.tiposTransacao.asMap().entries.map(
                                     (e) => DropdownMenuItem(
-                                      value: l10n.tiposTransacao[e.key],
-                                      child: Text(e.value),
+                                      value: e.value,
+                                      child: Text(l10n.tipoDisplayLabel(e.value)),
                                     ),
                                   ).toList(),
                               onChanged: ocupado
@@ -359,6 +375,10 @@ class _DespesasFixasPageState extends State<DespesasFixasPage> {
                           ]
                         ],
                       ),
+                      if (l10n.ajudaParaTipo(tipoSelecionado) != null) ...[
+                        const SizedBox(height: 8),
+                        _construirAjudaTipo(sheetContext, l10n.ajudaParaTipo(tipoSelecionado)!),
+                      ],
                       const SizedBox(height: 15),
                       TextField(
                         controller: descController,

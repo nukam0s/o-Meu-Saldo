@@ -1032,7 +1032,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                           child: DropdownButtonHideUnderline(
                             child: DropdownButton<String>(
                               value: tipoEditar, isExpanded: true,
-                              items: l10nModal.tiposTraduzidos.asMap().entries.map((e) => DropdownMenuItem<String>(value: l10nModal.tiposTransacao[e.key], child: Text(e.value))).toList(),
+                              items: l10nModal.tiposTransacao.asMap().entries.map((e) => DropdownMenuItem<String>(value: e.value, child: Text(l10nModal.tipoDisplayLabel(e.value)))).toList(),
                               onChanged: ocupado ? null : (novoValor) { setModalState(() { tipoEditar = novoValor!; }); },
                             ),
                           ),
@@ -1055,6 +1055,10 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                       ]
                     ],
                   ),
+                  if (l10nModal.ajudaParaTipo(tipoEditar) != null) ...[
+                    const SizedBox(height: 8),
+                    _construirAjudaTipo(sheetContext, l10nModal.ajudaParaTipo(tipoEditar)!),
+                  ],
                   const SizedBox(height: 15),
                   TextField(
                     controller: descEditarController,
@@ -1268,7 +1272,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                             child: DropdownButtonHideUnderline(
                               child: DropdownButton<String>(
                                 value: _tipoSelecionado, isExpanded: true,
-                                items: l10n.tiposTraduzidos.asMap().entries.map((e) => DropdownMenuItem<String>(value: l10n.tiposTransacao[e.key], child: Text(e.value))).toList(),
+                                items: l10n.tiposTransacao.asMap().entries.map((e) => DropdownMenuItem<String>(value: e.value, child: Text(l10n.tipoDisplayLabel(e.value)))).toList(),
                                 onChanged: guardando ? null : (novoValor) { sugestaoSeq++; setModalState(() { _tipoSelecionado = novoValor!; }); },
                               ),
                             ),
@@ -1309,6 +1313,10 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                         ]
                       ],
                     ),
+                    if (l10n.ajudaParaTipo(_tipoSelecionado) != null) ...[
+                      const SizedBox(height: 8),
+                      _construirAjudaTipo(sheetContext, l10n.ajudaParaTipo(_tipoSelecionado)!),
+                    ],
                     const SizedBox(height: 15),
                     TextField(
                       controller: _descController,
@@ -1807,6 +1815,22 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
     );
   }
 
+  /// Linha de ajuda contextual mostrada sob o seletor de tipo quando o
+  /// movimento é uma transferência de/para o Mealheiro.
+  Widget _construirAjudaTipo(BuildContext context, String texto) {
+    final cor = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.info_outline, size: 16, color: cor),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(texto, style: TextStyle(fontSize: 12, color: cor)),
+        ),
+      ],
+    );
+  }
+
   String _formatarDataHora(String isoDate) {
     final dt = cycle.tryParseDbDate(isoDate);
     if (dt == null) return isoDate;
@@ -1877,7 +1901,7 @@ class _HomeSwitcherState extends State<HomeSwitcher> {
                           subtitle: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text((isPoupancaDepositada || isPoupancaRetirada) ? l10n.transferencia : l10n.traduzirCategoria('${mov['categoria'] ?? ''}')),
+                              Text((isPoupancaDepositada || isPoupancaRetirada) ? l10n.tipoDisplayLabel('${mov['tipo']}') : l10n.traduzirCategoria('${mov['categoria'] ?? ''}')),
                               Text(_formatarDataHora('${mov['data_efetiva'] ?? ''}'), style: TextStyle(fontSize: 11, color: Colors.grey)),
                             ],
                           ),

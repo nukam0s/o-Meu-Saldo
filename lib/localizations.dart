@@ -82,6 +82,10 @@ class L10n {
     'cicloLabel': {'pt': 'Ciclo', 'en': 'Cycle'},
     'pesquisarEm': {'pt': 'Pesquisar em', 'en': 'Search in'},
     'transferencia': {'pt': 'Transferência', 'en': 'Transfer'},
+    'tipoPoupancaLabel': {'pt': 'Transferir para Poupança', 'en': 'Transfer to Savings'},
+    'tipoRetirarPoupancaLabel': {'pt': 'Retirar da Poupança', 'en': 'Withdraw from Savings'},
+    'ajudaPoupanca': {'pt': 'Sai do saldo disponível e entra no Mealheiro.', 'en': 'Leaves your available balance and goes into the Mealheiro (savings).'},
+    'ajudaRetirarPoupanca': {'pt': 'Sai do Mealheiro e volta ao saldo disponível.', 'en': 'Leaves the Mealheiro (savings) and goes back to your available balance.'},
     'semRegistos': {'pt': 'Ainda não há registos de', 'en': 'No records of'},
     'nesteCiclo': {'pt': 'neste ciclo.', 'en': 'in this cycle.'},
     'nenhumResultado': {'pt': 'Nenhum resultado encontrado para essa pesquisa.', 'en': 'No results found for that search.'},
@@ -235,6 +239,10 @@ class L10n {
   String get cicloLabel => _t('cicloLabel');
   String get pesquisarEm => _t('pesquisarEm');
   String get transferencia => _t('transferencia');
+  String get tipoPoupancaLabel => _t('tipoPoupancaLabel');
+  String get tipoRetirarPoupancaLabel => _t('tipoRetirarPoupancaLabel');
+  String get ajudaPoupanca => _t('ajudaPoupanca');
+  String get ajudaRetirarPoupanca => _t('ajudaRetirarPoupanca');
   String get nenhumaResultado => _t('nenhumResultado');
   String get semRegistos => _t('semRegistos');
   String get nesteCiclo => _t('nesteCiclo');
@@ -328,6 +336,44 @@ class L10n {
         return lang == 'pt' ? 'Retirar Poupança' : 'Withdraw Savings';
       default:
         return tipoBD;
+    }
+  }
+
+  /// Rótulo de apresentação (UI) para um tipo guardado na BD.
+  ///
+  /// Os valores internos/BD/CSV continuam a ser exatamente 'Poupança' e
+  /// 'Retirar Poupança'. Apenas a apresentação ao utilizador é ajustada para
+  /// deixar claro que são transferências de/para o Mealheiro.
+  String tipoDisplayLabel(String tipoBD) {
+    switch (tipoBD) {
+      case 'Despesa':
+        return lang == 'pt' ? 'Despesa' : 'Expense';
+      case 'Receita':
+        return lang == 'pt' ? 'Receita' : 'Income';
+      case 'Poupança':
+        return tipoPoupancaLabel;
+      case 'Retirar Poupança':
+        return tipoRetirarPoupancaLabel;
+      default:
+        return tipoBD;
+    }
+  }
+
+  /// Rótulos de apresentação alinhados por índice com [tiposTransacao].
+  List<String> get tiposDisplay =>
+      tiposTransacao.map(tipoDisplayLabel).toList(growable: false);
+
+  /// Texto de ajuda contextual para tipos de transferência com o Mealheiro.
+  ///
+  /// Devolve null para tipos que não movimentam o Mealheiro.
+  String? ajudaParaTipo(String tipoBD) {
+    switch (tipoBD) {
+      case 'Poupança':
+        return ajudaPoupanca;
+      case 'Retirar Poupança':
+        return ajudaRetirarPoupanca;
+      default:
+        return null;
     }
   }
 

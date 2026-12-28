@@ -31,7 +31,10 @@ O **Meu Saldo** é uma aplicação desenvolvida em [Flutter](https://flutter.dev
 ### 🐖 Mealheiro
 - Poupança total acumulada desde o início
 - Valor inicial ajustável (dinheiro poupado antes de usar a app)
-- Depósitos e levantamentos via "Poupança" / "Retirar Poupança"
+- Depósitos e levantamentos funcionam como **transferências**:
+  - **Transferir para Poupança** — sai do saldo disponível e entra no Mealheiro
+  - **Retirar da Poupança** — sai do Mealheiro e volta ao saldo disponível
+- Internamente (base de dados, backups CSV e cálculos) os tipos mantêm-se `Poupança` e `Retirar Poupança`; apenas a apresentação na interface usa os nomes acima
 
 ### 🏷️ Categorias com Orçamentos
 - Adiciona, remove e gere categorias personalizadas
@@ -40,7 +43,7 @@ O **Meu Saldo** é uma aplicação desenvolvida em [Flutter](https://flutter.dev
 - Indicação do **valor disponível** ou **excedido** em parêntesis
 
 ### 🔁 Contas Fixas
-- Movimentos recorrentes mensais (despesas, receitas, poupança)
+- Movimentos recorrentes mensais (despesas, receitas e transferências de/para a poupança)
 - **Edição** direta na lista ao tocar num item
 - **Diferenciação visual** por tipo (ícones e cores diferentes)
 
